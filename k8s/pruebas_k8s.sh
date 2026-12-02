@@ -17,6 +17,10 @@ cd "$(dirname "$0")/.."
 [[ -f .env ]] && { set -a; . ./.env; set +a; }
 
 NS=inscripciones
+kubectl get namespace "$NS" >/dev/null 2>&1 || {
+    echo "El sistema no esta desplegado: primero corre ./k8s/desplegar.sh y espera a que termine sin errores."
+    exit 1
+}
 IP=$(minikube ip)
 GW="http://$IP:30080"
 

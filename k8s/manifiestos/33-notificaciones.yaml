@@ -26,7 +26,7 @@ spec:
       containers:
         - name: notificaciones
           image: inscripciones/notificaciones:k8s
-          imagePullPolicy: Never      # la imagen se construye dentro de Minikube
+          imagePullPolicy: Never      # la copia desplegar.sh a Minikube (minikube image load)
           ports:
             - name: https             # API y /metrics, solo con mTLS
               containerPort: 8443

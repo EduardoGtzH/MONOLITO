@@ -97,9 +97,13 @@ Antes, apaga docker compose para que no compitan por la memoria (el script lo ha
 ```
 
 `desplegar.sh` instala `kubectl` y `minikube` si faltan, arranca Minikube (4 GB, driver
-docker), construye las imágenes **dentro** de Minikube (`imagePullPolicy: Never`, como en
-el Makefile de `K8_Lab`), crea los certificados y los Secrets, carga las configuraciones
-como ConfigMaps y aplica los manifiestos en orden. Al final imprime:
+docker), construye las imágenes con el Docker de la VM y las copia a Minikube con
+`minikube image load` (`imagePullPolicy: Never`, como en `K8_Lab`), crea los certificados y
+los Secrets, carga las configuraciones como ConfigMaps y aplica los manifiestos en orden.
+La etiqueta de cada imagen lleva su id (`k8s-<12 caracteres>`): si el código cambia,
+Kubernetes hace un rolling update. Así funciona con cualquier runtime de Minikube (desde
+la v1.39 el predeterminado es containerd, donde `minikube docker-env` no sirve para
+construir). Al final imprime:
 
 | Qué | Dirección |
 |---|---|
@@ -268,7 +272,8 @@ inscripciones y bajas, sesiones, y los logs. Cada log con `trace_id` tiene un bo
 | `minikube start` falla por memoria | `MINIKUBE_MEMORIA=3584 ./k8s/desplegar.sh` y apaga docker compose |
 | Pods en `ImagePullBackOff` | Minikube no pudo descargar una imagen (DNS o internet). Revisa `minikube ssh -- ping -c1 registry-1.docker.io` y vuelve a correr `desplegar.sh` |
 | Los servicios reinician unas veces al principio | Normal: esperan a Postgres y a Kafka. Si siguen en `CrashLoopBackOff`: `kubectl logs deploy/materias` |
-| `ErrImageNeverPull` | La imagen no está dentro de Minikube: vuelve a correr `desplegar.sh` (construye con `minikube docker-env`) |
+| `ErrImageNeverPull` | La imagen no está dentro de Minikube: vuelve a correr `desplegar.sh` (la copia con `minikube image load`; `minikube image ls` dice cuáles tiene) |
+| `docker-env ... containerd ... experimental` o `moby/buildkit ... 404` | Era la versión anterior de `desplegar.sh`, que construía con `minikube docker-env`; la actual ya no lo usa |
 | Un servicio no se conecta a Postgres o Kafka con error de certificado | Los certificados cambiaron y los pods viejos tienen los anteriores: `./k8s/desplegar.sh` reinicia todo; si no, `./k8s/desplegar.sh --limpio` |
 | Grafana sin datos | Espera 30 s (Prometheus lee cada 15 s) y revisa en Prometheus → Status → Targets que los 12 estén `UP` |
 | Empezar de cero | `./k8s/desplegar.sh --limpio` (o `minikube delete` para borrar también el cluster) |

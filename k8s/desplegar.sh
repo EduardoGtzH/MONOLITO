@@ -10,7 +10,7 @@
 # Pasos (cada uno se puede correr a mano, ver el README):
 #   1. kubectl y minikube (los instala si faltan)
 #   2. minikube start con el driver docker
-#   3. construir las imagenes DENTRO de Minikube (imagePullPolicy: Never)
+#   3. construir las imagenes con Docker y copiarlas a Minikube (imagePullPolicy: Never)
 #   4. certificados (k8s/certs.sh) y Secrets
 #   5. ConfigMaps con las configuraciones de k8s/config y los SQL de db/init
 #   6. kubectl apply, en orden: datos, observabilidad, servicios, entrada
@@ -88,6 +88,7 @@ else
     minikube start --driver=docker --cpus="${MINIKUBE_CPUS:-$cpus}" --memory="${MINIKUBE_MEMORIA:-4096}"
     ok "minikube arrancado"
 fi
+kubectl wait --for=condition=Ready node --all --timeout=180s >/dev/null || error "el nodo de Minikube no quedo Ready (minikube status / minikube logs)"
 kubectl get nodes
 
 if [[ "${1:-}" == "--limpio" ]] && kubectl get namespace "$NS" >/dev/null 2>&1; then
@@ -96,18 +97,46 @@ if [[ "${1:-}" == "--limpio" ]] && kubectl get namespace "$NS" >/dev/null 2>&1; 
 fi
 
 # ---------------------------------------------------------------------------
-paso "3. Imagenes (dentro de Minikube)"
-# Con docker-env, el comando docker de esta terminal le habla al Docker de
-# Minikube: las imagenes quedan ahi y los pods las usan sin descargarlas.
-eval "$(minikube docker-env)"
+paso "3. Imagenes"
+# Se construyen con el Docker de esta maquina (el mismo de docker compose, con
+# su cache) y se copian a Minikube con "minikube image load". Asi funciona con
+# cualquier runtime del nodo: desde minikube v1.39 el predeterminado es
+# containerd, y ahi "minikube docker-env" no sirve para construir.
+#
+# La etiqueta lleva el id de la imagen (k8s-<12 caracteres>): si el codigo
+# cambia, la etiqueta cambia y Kubernetes hace un rolling update; si no
+# cambia, no se vuelve a copiar.
+declare -A IMAGEN
+
+# cargar <imagen>: la copia del Docker de esta maquina a Minikube (si falta).
+cargar() {
+    local img=$1 tar
+    minikube image ls 2>/dev/null | grep -qF "$img" && return 0
+    if ! minikube image load "$img" >/dev/null 2>&1; then
+        tar=$(mktemp --suffix=.tar)
+        docker save -o "$tar" "$img" && minikube image load "$tar" >/dev/null || true
+        rm -f "${tar:?}"
+    fi
+    minikube image ls 2>/dev/null | grep -qF "$img" || error "no se pudo copiar $img a Minikube (prueba: minikube image load $img)"
+}
+
+# construir <nombre> <carpeta> [opciones de docker build]
+construir() {
+    local nombre=$1 dir=$2 id img; shift 2
+    id=$(docker build -q "$@" -t "inscripciones/$nombre:k8s" "$dir") || error "fallo docker build de $dir"
+    id=${id##*sha256:}
+    img="inscripciones/$nombre:k8s-${id:0:12}"
+    docker tag "inscripciones/$nombre:k8s" "$img"
+    cargar "$img"
+    IMAGEN[$nombre]=$img
+    ok "$img"
+}
+
 for s in alumnos materias inscripciones notificaciones; do
-    docker build -q -t "inscripciones/$s:k8s" "services/$s" >/dev/null
-    ok "inscripciones/$s:k8s"
+    construir "$s" "services/$s"
 done
 # La pagina sin URL fija: la sirve el mismo gateway que atiende la API.
-docker build -q -t inscripciones/frontend:k8s --build-arg VITE_API_URL= frontend >/dev/null
-ok "inscripciones/frontend:k8s"
-eval "$(minikube docker-env --unset)"
+construir frontend frontend --build-arg VITE_API_URL=
 
 # ---------------------------------------------------------------------------
 paso "4. Certificados y Secrets"
@@ -161,14 +190,28 @@ ok "configuraciones cargadas"
 # ---------------------------------------------------------------------------
 paso "6. Despliegue"
 M=k8s/manifiestos
-esperar() { kubectl -n "$NS" rollout status "deployment/$1" --timeout="${2:-300s}"; }
+# esperar <deployment> [tiempo]: si no queda listo, ensena por que y se detiene.
+esperar() {
+    kubectl -n "$NS" rollout status "deployment/$1" --timeout="${2:-600s}" >/dev/null && return 0
+    echo ""; kubectl -n "$NS" get pods -o wide
+    echo ""; kubectl -n "$NS" get events --sort-by=.lastTimestamp 2>/dev/null | tail -15
+    error "$1 no quedo listo. Arriba estan los pods y los ultimos eventos (detalle: kubectl describe pod <nombre>). Se puede volver a correr ./k8s/desplegar.sh"
+}
+# aplicar_con_imagen <manifiesto> <nombre>: aplica con la etiqueta recien construida.
+aplicar_con_imagen() {
+    sed "s#image: inscripciones/$2:k8s\$#image: ${IMAGEN[$2]}#" "$1" | kubectl apply -f -
+}
 
 # El Job de topicos no se puede modificar: se borra y se vuelve a crear
 # (--if-not-exists hace que correrlo otra vez no haga daño).
 kubectl -n "$NS" delete job kafka-topicos --ignore-not-found >/dev/null
 kubectl apply -f $M/10-postgres.yaml -f $M/20-kafka.yaml
-esperar postgres; esperar kafka
-kubectl -n "$NS" wait --for=condition=complete job/kafka-topicos --timeout=300s
+esperar postgres; ok "postgres"
+esperar kafka; ok "kafka"
+kubectl -n "$NS" wait --for=condition=complete job/kafka-topicos --timeout=300s >/dev/null || {
+    kubectl -n "$NS" logs job/kafka-topicos --tail=30
+    error "el Job kafka-topicos no termino (arriba su log)"
+}
 ok "Postgres, Kafka y sus 5 topicos"
 
 # ¿Ya estaba desplegado? Entonces, al final, se reinician los pods para que
@@ -179,9 +222,12 @@ ya_estaba=$(kubectl -n "$NS" get deployment alumnos -o name 2>/dev/null || true)
 kubectl apply -f $M/50-prometheus.yaml -f $M/51-loki.yaml -f $M/52-alloy.yaml \
               -f $M/53-jaeger.yaml -f $M/54-grafana.yaml
 
-kubectl apply -f $M/30-alumnos.yaml -f $M/31-materias.yaml \
-              -f $M/32-inscripciones.yaml -f $M/33-notificaciones.yaml
-kubectl apply -f $M/40-frontend.yaml -f $M/41-gateway.yaml
+aplicar_con_imagen $M/30-alumnos.yaml alumnos
+aplicar_con_imagen $M/31-materias.yaml materias
+aplicar_con_imagen $M/32-inscripciones.yaml inscripciones
+aplicar_con_imagen $M/33-notificaciones.yaml notificaciones
+aplicar_con_imagen $M/40-frontend.yaml frontend
+kubectl apply -f $M/41-gateway.yaml
 
 if [[ -n "$ya_estaba" ]]; then
     kubectl -n "$NS" rollout restart deployment -l 'parte in (backend,entrada,observabilidad)' >/dev/null
@@ -190,7 +236,7 @@ fi
 
 for d in alumnos materias inscripciones notificaciones frontend gateway \
          prometheus loki alloy jaeger grafana; do
-    esperar "$d" 300s >/dev/null && ok "$d"
+    esperar "$d" && ok "$d"
 done
 
 kubectl -n "$NS" get pods -o wide
