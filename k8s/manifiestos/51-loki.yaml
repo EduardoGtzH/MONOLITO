@@ -1,0 +1,62 @@
+# Loki: el pilar de los LOGS (config en k8s/config/loki.yaml). Guarda en un
+# emptyDir: si el pod se recrea, empieza de cero.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: loki
+  namespace: inscripciones
+  labels:
+    app: loki
+    parte: observabilidad
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: loki
+  template:
+    metadata:
+      labels:
+        app: loki
+        parte: observabilidad
+    spec:
+      enableServiceLinks: false
+      securityContext:
+        fsGroup: 10001     # el usuario de la imagen de Loki
+      containers:
+        - name: loki
+          image: grafana/loki:3.7.9
+          args: ["-config.file=/etc/loki/loki.yaml"]
+          ports:
+            - name: http
+              containerPort: 3100
+          readinessProbe:
+            httpGet: {path: /ready, port: http}
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            requests: {cpu: 50m, memory: 96Mi}
+            limits: {memory: 300Mi}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/loki
+            - name: datos
+              mountPath: /loki
+      volumes:
+        - name: config
+          configMap:
+            name: loki
+        - name: datos
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: loki
+  namespace: inscripciones
+spec:
+  selector:
+    app: loki
+  ports:
+    - name: http
+      port: 3100
+      targetPort: http

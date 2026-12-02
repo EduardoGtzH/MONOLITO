@@ -1,0 +1,52 @@
+# Jaeger v2: el pilar de las TRAZAS. Recibe los spans de los servicios en
+# formato Zipkin (puerto 9411) y los junta por trace id. La interfaz web
+# esta en el 16686.
+#
+# El receptor exige mTLS igual que los servicios: solo acepta spans de quien
+# presente un certificado firmado por la CA del proyecto.
+
+service:
+  extensions: [jaeger_storage, jaeger_query]
+  pipelines:
+    traces:
+      receivers: [zipkin]
+      processors: [batch]
+      exporters: [jaeger_storage_exporter]
+  telemetry:
+    metrics:
+      level: none
+    traces:
+      level: none        # Jaeger no se traza a si mismo
+    logs:
+      level: warn
+
+extensions:
+  jaeger_query:
+    storage:
+      traces: memoria
+    http:
+      endpoint: 0.0.0.0:16686
+    grpc:
+      endpoint: 0.0.0.0:16685
+
+  jaeger_storage:
+    backends:
+      memoria:
+        memory:
+          max_traces: 20000
+
+receivers:
+  zipkin:
+    endpoint: 0.0.0.0:9411
+    tls:
+      cert_file: /etc/tls/tls.crt
+      key_file: /etc/tls/tls.key
+      client_ca_file: /etc/tls/ca.crt
+      min_version: "1.3"
+
+processors:
+  batch:
+
+exporters:
+  jaeger_storage_exporter:
+    trace_storage: memoria

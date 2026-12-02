@@ -18,9 +18,16 @@
 #
 # --if-not-exists hace que correrlo dos veces no falle: kafka-init vuelve a
 # ejecutarse cada vez que se levanta el sistema.
+#
+# En Kubernetes lo corre un Job, y Kafka exige TLS mutuo: KAFKA_CLIENTE_CONFIG
+# apunta al archivo con el certificado (k8s/config/kafka-cliente.properties).
 set -euo pipefail
 
 BROKER="${KAFKA_BROKER:-kafka:9092}"
+EXTRA=()
+if [[ -n "${KAFKA_CLIENTE_CONFIG:-}" ]]; then
+    EXTRA=(--command-config "$KAFKA_CLIENTE_CONFIG")
+fi
 TOPICOS=(
     alumnos.registrados
     inscripciones.creadas
@@ -30,10 +37,10 @@ TOPICOS=(
 )
 
 for topico in "${TOPICOS[@]}"; do
-    /opt/kafka/bin/kafka-topics.sh --bootstrap-server "$BROKER" \
+    /opt/kafka/bin/kafka-topics.sh --bootstrap-server "$BROKER" "${EXTRA[@]}" \
         --create --if-not-exists --topic "$topico" \
         --partitions 3 --replication-factor 1
 done
 
 echo "Topicos listos:"
-/opt/kafka/bin/kafka-topics.sh --bootstrap-server "$BROKER" --describe
+/opt/kafka/bin/kafka-topics.sh --bootstrap-server "$BROKER" "${EXTRA[@]}" --describe

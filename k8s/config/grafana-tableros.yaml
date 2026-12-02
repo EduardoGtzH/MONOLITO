@@ -1,0 +1,10 @@
+# Grafana carga los tableros que esten en esta carpeta al arrancar.
+apiVersion: 1
+
+providers:
+  - name: inscripciones
+    folder: Inscripciones
+    type: file
+    disableDeletion: true
+    options:
+      path: /var/lib/grafana/tableros

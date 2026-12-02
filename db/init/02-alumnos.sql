@@ -8,6 +8,9 @@ CREATE TABLE alumnos (
     semestre          INTEGER      NOT NULL CHECK (semestre BETWEEN 1 AND 12),
     creditos_cursados INTEGER      NOT NULL DEFAULT 0,
     activo            BOOLEAN      NOT NULL DEFAULT TRUE,
+    -- Hash PBKDF2 de la contraseña (ver services/alumnos/auth/auth.go). La
+    -- contraseña en si nunca se guarda.
+    password_hash     TEXT,
     creado_en         TIMESTAMP    NOT NULL DEFAULT NOW()
 );
 

@@ -1,0 +1,65 @@
+# La pagina web (React). La imagen se construye con VITE_API_URL vacio: la
+# pagina y la API salen del mismo gateway, asi que las rutas son relativas.
+# Solo el gateway le habla, con mTLS (k8s/config/frontend-nginx.conf).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  namespace: inscripciones
+  labels:
+    app: frontend
+    parte: entrada
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: frontend
+  template:
+    metadata:
+      labels:
+        app: frontend
+        parte: entrada
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: frontend
+          image: inscripciones/frontend:k8s
+          imagePullPolicy: Never
+          ports:
+            - name: https
+              containerPort: 8443
+            - name: salud
+              containerPort: 8081
+          readinessProbe:
+            httpGet: {path: /salud, port: salud}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 10m, memory: 8Mi}
+            limits: {memory: 48Mi}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/nginx/conf.d/default.conf
+              subPath: frontend-nginx.conf
+            - name: tls
+              mountPath: /etc/tls
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: frontend-nginx
+        - name: tls
+          secret:
+            secretName: tls-frontend
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+  namespace: inscripciones
+spec:
+  selector:
+    app: frontend
+  ports:
+    - name: https
+      port: 8443
+      targetPort: https

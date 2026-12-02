@@ -22,6 +22,7 @@ Es deterministico (semilla fija): correrlo dos veces da los mismos archivos.
 
     python3 db/generar_datos.py
 """
+import hashlib
 import os
 import random
 from datetime import datetime, timedelta
@@ -29,6 +30,11 @@ from datetime import datetime, timedelta
 SEMILLA = 2026
 MAX_CREDITOS = 30          # el mismo limite que usa inscripciones (MAX_CREDITOS)
 ALUMNOS_GENERADOS = 200
+
+# Contraseña de todos los alumnos de prueba. En la base solo queda el hash,
+# en el mismo formato que usa services/alumnos/auth (PBKDF2-HMAC-SHA256).
+PASSWORD = "alumno2026"
+ITERACIONES = 60000
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
 SALIDA = os.path.join(AQUI, "init")
@@ -153,6 +159,13 @@ def sql_texto(s):
     return "'" + s.replace("'", "''") + "'"
 
 
+def hash_password(rnd, password):
+    """Mismo formato que auth.HashPassword: pbkdf2_sha256$iter$sal$hash."""
+    sal = bytes(rnd.getrandbits(8) for _ in range(16))
+    h = hashlib.pbkdf2_hmac("sha256", password.encode(), sal, ITERACIONES, 32)
+    return f"pbkdf2_sha256${ITERACIONES}${sal.hex()}${h.hex()}"
+
+
 def main():
     rnd = random.Random(SEMILLA)
 
@@ -209,10 +222,19 @@ def main():
     # ---------------------------------------------------------- archivos
     cab = "-- Generado por db/generar_datos.py. No lo edites a mano: cambia el\n-- generador y vuelve a correrlo.\n"
 
+    # Las sales salen de otro generador para no mover los datos de arriba.
+    rnd_sal = random.Random(SEMILLA + 1)
+    originales = ["A01234567", "A01234568", "A01234569", "A01234570"]
+
     with open(os.path.join(SALIDA, "10-datos-alumnos.sql"), "w") as f:
         f.write(cab + "\\connect alumnos_db\n\n")
-        f.write("INSERT INTO alumnos (matricula, nombre, carrera, semestre, creditos_cursados) VALUES\n")
-        f.write(",\n".join(f"    ({sql_texto(a[0])}, {sql_texto(a[1])}, {sql_texto(a[2])}, {a[3]}, {a[4]})"
+        f.write(f"-- Todos los alumnos entran con la contraseña {PASSWORD}.\n")
+        for m in originales:
+            f.write(f"UPDATE alumnos SET password_hash = {sql_texto(hash_password(rnd_sal, PASSWORD))} "
+                    f"WHERE matricula = {sql_texto(m)};\n")
+        f.write("\nINSERT INTO alumnos (matricula, nombre, carrera, semestre, creditos_cursados, password_hash) VALUES\n")
+        f.write(",\n".join(f"    ({sql_texto(a[0])}, {sql_texto(a[1])}, {sql_texto(a[2])}, {a[3]}, {a[4]}, "
+                           f"{sql_texto(hash_password(rnd_sal, PASSWORD))})"
                            for a in alumnos) + ";\n\n")
         filas = [(m, c) for m, cs in APROBADAS_ORIGINALES.items() for c in cs]
         filas += [(a[0], c) for a in alumnos for c in a[5]]

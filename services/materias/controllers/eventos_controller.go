@@ -22,7 +22,7 @@ type EventosController struct {
 
 // InscripcionCancelada devuelve el lugar del grupo. Si regresa error, kafkax
 // lo reintenta; si regresa nil, se confirma el offset y sigue el siguiente.
-func (c *EventosController) InscripcionCancelada(_ context.Context, msg kafka.Message) error {
+func (c *EventosController) InscripcionCancelada(ctx context.Context, msg kafka.Message) error {
 	var e events.InscripcionCancelada
 	if err := json.Unmarshal(msg.Value, &e); err != nil {
 		// Reintentar un JSON roto nunca va a funcionar: se registra y se sigue.
@@ -44,7 +44,7 @@ func (c *EventosController) InscripcionCancelada(_ context.Context, msg kafka.Me
 	// El lugar ya esta libre en la base. Ahora se avisa, para que
 	// inscripciones lo ofrezca al primero de la lista de espera. Si Kafka
 	// falla, el lugar queda libre y cualquiera lo puede tomar.
-	if err := c.Eventos.LugarLiberado(e.GrupoID, e.MateriaClave); err != nil {
+	if err := c.Eventos.LugarLiberado(ctx, e.GrupoID, e.MateriaClave); err != nil {
 		log.Printf("ADVERTENCIA: lugar del grupo %d devuelto, pero Kafka no confirmo lugares.liberados: %v",
 			e.GrupoID, err)
 	}

@@ -9,8 +9,10 @@ import (
 
 	"github.com/segmentio/kafka-go"
 
+	"inscripciones.com/notificaciones/auth"
 	"inscripciones.com/notificaciones/events"
 	"inscripciones.com/notificaciones/models"
+	"inscripciones.com/notificaciones/observabilidad"
 )
 
 // NotificacionController tiene dos entradas: los mensajes de Kafka (Manejar)
@@ -29,7 +31,7 @@ type aviso struct {
 
 // Manejar recibe los eventos de los cuatro topicos. msg.Topic dice de cual
 // vino, y con eso se sabe que estructura tiene el JSON.
-func (c *NotificacionController) Manejar(_ context.Context, msg kafka.Message) error {
+func (c *NotificacionController) Manejar(ctx context.Context, msg kafka.Message) error {
 	var a aviso
 
 	switch msg.Topic {
@@ -87,8 +89,10 @@ func (c *NotificacionController) Manejar(_ context.Context, msg kafka.Message) e
 		log.Printf("[%s] evento %s repetido, no se manda otra vez", c.Instancia, a.eventoID)
 		return nil
 	}
-	log.Printf("[%s] %s particion=%d offset=%d -> correo: %s",
-		c.Instancia, msg.Topic, msg.Partition, msg.Offset, a.correo)
+	// Con el trace_id: en Grafana, de este log se salta a la traza que lo
+	// provoco (la inscripcion, la baja...).
+	observabilidad.Log(ctx).Info(fmt.Sprintf("[%s] %s particion=%d offset=%d -> correo: %s",
+		c.Instancia, msg.Topic, msg.Partition, msg.Offset, a.correo))
 	return nil
 }
 
@@ -117,6 +121,9 @@ func (c *NotificacionController) NotificacionesHandler(w http.ResponseWriter, r 
 		http.Error(w, "falta el parametro 'matricula'", http.StatusBadRequest)
 		return
 	}
+	if auth.ExigirAlumno(w, r, matricula) == nil {
+		return
+	}
 	lista, err := c.Model.DeAlumno(matricula)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -129,6 +136,9 @@ func (c *NotificacionController) NotificacionesHandler(w http.ResponseWriter, r 
 func (c *NotificacionController) CoordinacionHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "metodo no permitido", http.StatusMethodNotAllowed)
+		return
+	}
+	if auth.ExigirRol(w, r, auth.RolCoordinacion) == nil {
 		return
 	}
 	lista, err := c.Model.Coordinacion()

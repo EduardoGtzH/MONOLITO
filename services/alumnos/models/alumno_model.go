@@ -2,8 +2,15 @@ package models
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
+
+	"inscripciones.com/alumnos/auth"
 )
+
+// ErrCredenciales no dice si fallo la matricula o la contraseña, a proposito:
+// asi nadie puede averiguar que matriculas existen probando.
+var ErrCredenciales = errors.New("matricula o contraseña incorrecta")
 
 // Alumno is the resource this service owns. The json tags control how it
 // is serialized in the API responses.
@@ -97,15 +104,35 @@ func (m *AlumnoModel) materiasAprobadas(matricula string) ([]string, error) {
 
 // Create inserts a new student. RETURNING lets Postgres hand back the
 // generated id in the same round trip instead of a second SELECT.
-func (m *AlumnoModel) Create(a Alumno) (*Alumno, error) {
-	query := `INSERT INTO alumnos (matricula, nombre, carrera, semestre, creditos_cursados)
-	          VALUES ($1, $2, $3, $4, $5)
+// La contraseña no se guarda: se guarda su hash (ver auth.HashPassword).
+func (m *AlumnoModel) Create(a Alumno, password string) (*Alumno, error) {
+	query := `INSERT INTO alumnos (matricula, nombre, carrera, semestre, creditos_cursados, password_hash)
+	          VALUES ($1, $2, $3, $4, $5, $6)
 	          RETURNING id, activo`
 
 	err := m.DB.QueryRow(query, a.Matricula, a.Nombre, a.Carrera,
-		a.Semestre, a.CreditosCursados).Scan(&a.ID, &a.Activo)
+		a.Semestre, a.CreditosCursados, auth.HashPassword(password)).Scan(&a.ID, &a.Activo)
 	if err != nil {
 		return nil, err
 	}
 	return &a, nil
+}
+
+// Autenticar revisa matricula y contraseña. Un alumno dado de baja, o uno
+// sin contraseña guardada, tampoco entra.
+func (m *AlumnoModel) Autenticar(matricula, password string) (*Alumno, error) {
+	a := &Alumno{Matricula: matricula}
+	var hash sql.NullString
+	err := m.DB.QueryRow(`SELECT nombre, activo, password_hash FROM alumnos WHERE matricula = $1`,
+		matricula).Scan(&a.Nombre, &a.Activo, &hash)
+	if err == sql.ErrNoRows {
+		return nil, ErrCredenciales
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !a.Activo || !hash.Valid || !auth.PasswordCorrecta(password, hash.String) {
+		return nil, ErrCredenciales
+	}
+	return a, nil
 }

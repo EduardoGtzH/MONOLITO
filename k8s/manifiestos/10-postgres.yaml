@@ -1,0 +1,115 @@
+# PostgreSQL: un servidor con las cuatro bases (una por servicio), igual que
+# en docker compose. Las tablas y los datos los crean los scripts de db/init
+# (ConfigMap postgres-init) la primera vez que arranca con el disco vacio.
+#
+# Por la red solo acepta conexiones con TLS y certificado de cliente firmado
+# por la CA del proyecto, ademas de la contraseña (k8s/config/pg_hba.conf).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-datos
+  namespace: inscripciones
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  namespace: inscripciones
+  labels:
+    app: postgres
+    parte: datos
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate        # dos Postgres sobre el mismo disco no se puede
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+        parte: datos
+    spec:
+      enableServiceLinks: false
+      securityContext:
+        fsGroup: 70       # el usuario postgres de la imagen alpine
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          args:
+            - -c
+            - ssl=on
+            - -c
+            - ssl_cert_file=/etc/postgresql/tls/tls.crt
+            - -c
+            - ssl_key_file=/etc/postgresql/tls/tls.key
+            - -c
+            - ssl_ca_file=/etc/postgresql/tls/ca.crt
+            - -c
+            - ssl_min_protocol_version=TLSv1.3
+            - -c
+            - hba_file=/etc/postgresql/hba/pg_hba.conf
+          env:
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef: {name: postgres-credenciales, key: usuario}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: postgres-credenciales, key: password}
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - name: postgres
+              containerPort: 5432
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "postgres"]
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          volumeMounts:
+            - name: datos
+              mountPath: /var/lib/postgresql/data
+            - name: init
+              mountPath: /docker-entrypoint-initdb.d
+            - name: hba
+              mountPath: /etc/postgresql/hba
+            - name: tls
+              mountPath: /etc/postgresql/tls
+              readOnly: true
+      volumes:
+        - name: datos
+          persistentVolumeClaim:
+            claimName: postgres-datos
+        - name: init
+          configMap:
+            name: postgres-init
+        - name: hba
+          configMap:
+            name: postgres-hba
+        - name: tls
+          secret:
+            secretName: tls-postgres
+            # Postgres exige que nadie mas pueda leer la llave: dueño root,
+            # grupo postgres (fsGroup), permisos 0640.
+            defaultMode: 0640
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: inscripciones
+spec:
+  selector:
+    app: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres

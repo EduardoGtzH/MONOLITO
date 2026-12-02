@@ -1,6 +1,7 @@
 package models
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -46,6 +47,9 @@ type Contexto struct {
 	Actuales []Inscripcion                   // rows from this service's own DB
 	Horarios map[int]*connectors.GrupoRemoto // grupo id -> schedule, fetched remotely
 
+	// peticion es el context.Context de la peticion: lleva la traza a las
+	// llamadas que hacen las reglas a alumnos y materias.
+	peticion  context.Context
 	model     *InscripcionModel
 	connector *connectors.ServiciosConnector
 	fila      *FilaModel
@@ -204,7 +208,7 @@ func validarGrupoSinLugar(ctx *Contexto) error {
 }
 
 func validarAlumnoExiste(ctx *Contexto) error {
-	alumno, err := ctx.connector.GetAlumno(ctx.Matricula)
+	alumno, err := ctx.connector.GetAlumno(ctx.peticion, ctx.Matricula)
 	if err != nil {
 		return err
 	}
@@ -216,7 +220,7 @@ func validarAlumnoExiste(ctx *Contexto) error {
 }
 
 func validarGrupoExiste(ctx *Contexto) error {
-	grupo, err := ctx.connector.GetGrupo(ctx.GrupoID)
+	grupo, err := ctx.connector.GetGrupo(ctx.peticion, ctx.GrupoID)
 	if err != nil {
 		return err
 	}
@@ -264,7 +268,7 @@ func validarSinEmpalme(ctx *Contexto) error {
 		wg.Add(1)
 		go func(idx int, grupoID int) {
 			defer wg.Done()
-			grupo, err := ctx.connector.GetGrupo(grupoID)
+			grupo, err := ctx.connector.GetGrupo(ctx.peticion, grupoID)
 			if err != nil {
 				errores[idx] = err
 				return

@@ -1,0 +1,72 @@
+# Jaeger: el pilar de las TRAZAS (config en k8s/config/jaeger.yaml). Recibe
+# spans en el 9411 (solo con mTLS) y muestra la interfaz en el 16686.
+# Guarda en memoria las ultimas 20 000 trazas.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jaeger
+  namespace: inscripciones
+  labels:
+    app: jaeger
+    parte: observabilidad
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: jaeger
+  template:
+    metadata:
+      labels:
+        app: jaeger
+        parte: observabilidad
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: jaeger
+          # 2.20: la ultima version con la API que usa Grafana para buscar trazas.
+          image: jaegertracing/jaeger:2.20.0
+          args: ["--config", "/etc/jaeger/jaeger.yaml"]
+          env:
+            - {name: OTEL_TRACES_EXPORTER, value: "none"}   # que no se trace a si mismo
+          ports:
+            - name: zipkin
+              containerPort: 9411
+            - name: ui
+              containerPort: 16686
+          readinessProbe:
+            tcpSocket: {port: ui}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 30m, memory: 64Mi}
+            limits: {memory: 300Mi}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/jaeger
+            - name: tls
+              mountPath: /etc/tls
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: jaeger
+        - name: tls
+          secret:
+            secretName: tls-jaeger
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jaeger
+  namespace: inscripciones
+spec:
+  type: NodePort
+  selector:
+    app: jaeger
+  ports:
+    - name: zipkin
+      port: 9411
+      targetPort: zipkin
+    - name: ui
+      port: 16686
+      targetPort: ui
+      nodePort: 30686

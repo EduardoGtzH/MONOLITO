@@ -14,6 +14,8 @@ import (
 	"inscripciones.com/notificaciones/events"
 	"inscripciones.com/notificaciones/kafkax"
 	"inscripciones.com/notificaciones/models"
+	"inscripciones.com/notificaciones/mtls"
+	"inscripciones.com/notificaciones/observabilidad"
 
 	_ "github.com/lib/pq"
 )
@@ -58,10 +60,12 @@ func main() {
 	if v := os.Getenv("INSTANCE_ID"); v != "" {
 		instanceID = v
 	}
+	// Logs en JSON, metricas y trazas (ver el paquete observabilidad).
+	observabilidad.Iniciar("notificaciones", instanceID, mtls.Transporte())
 
-	connStr := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=disable",
+	connStr := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s %s",
 		os.Getenv("DB_HOST"), os.Getenv("DB_PORT"), os.Getenv("DB_USER"),
-		os.Getenv("DB_PASSWORD"), os.Getenv("DB_NAME"))
+		os.Getenv("DB_PASSWORD"), os.Getenv("DB_NAME"), mtls.ParametrosPostgres())
 	db := conectarDB(connStr)
 	defer db.Close()
 
@@ -92,9 +96,10 @@ func main() {
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/notificaciones", withInstanceHeader(controller.NotificacionesHandler))
-	mux.HandleFunc("/notificaciones/coordinacion", withInstanceHeader(controller.CoordinacionHandler))
+	mux.HandleFunc("/notificaciones", observabilidad.Envolver("/notificaciones", controller.NotificacionesHandler))
+	mux.HandleFunc("/notificaciones/coordinacion", observabilidad.Envolver("/notificaciones/coordinacion", controller.CoordinacionHandler))
 	mux.HandleFunc("/heartbeat", withInstanceHeader(heartbeatHandler))
+	mux.HandleFunc("/metrics", observabilidad.MetricasHandler)
 
 	// Igual que en los otros servicios: registro en Consul y servidor HTTP.
 	// Se queda aqui hasta que llega SIGTERM (docker stop).

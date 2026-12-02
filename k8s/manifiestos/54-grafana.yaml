@@ -1,0 +1,77 @@
+# Grafana: junta los tres pilares en un solo lugar. Ya trae las fuentes de
+# datos (Prometheus, Loki, Jaeger) y el tablero "Inscripciones". Entra sin
+# usuario, para la demo: http://<minikube ip>:30300
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana
+  namespace: inscripciones
+  labels:
+    app: grafana
+    parte: observabilidad
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: grafana
+  template:
+    metadata:
+      labels:
+        app: grafana
+        parte: observabilidad
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: grafana
+          image: grafana/grafana:12.4.0
+          env:
+            - {name: GF_AUTH_ANONYMOUS_ENABLED, value: "true"}
+            - {name: GF_AUTH_ANONYMOUS_ORG_ROLE, value: "Admin"}
+            - {name: GF_AUTH_DISABLE_LOGIN_FORM, value: "true"}
+            - {name: GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH, value: "/var/lib/grafana/tableros/inscripciones.json"}
+            - {name: GF_ANALYTICS_REPORTING_ENABLED, value: "false"}
+            - {name: GF_ANALYTICS_CHECK_FOR_UPDATES, value: "false"}
+            - {name: GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES, value: "false"}
+            - {name: GF_NEWS_NEWS_FEED_ENABLED, value: "false"}
+            - {name: GF_PLUGINS_PREINSTALL_DISABLED, value: "true"}
+          ports:
+            - name: http
+              containerPort: 3000
+          readinessProbe:
+            httpGet: {path: /api/health, port: http}
+            periodSeconds: 10
+          resources:
+            requests: {cpu: 50m, memory: 96Mi}
+            limits: {memory: 350Mi}
+          volumeMounts:
+            - name: fuentes
+              mountPath: /etc/grafana/provisioning/datasources
+            - name: proveedor
+              mountPath: /etc/grafana/provisioning/dashboards
+            - name: tableros
+              mountPath: /var/lib/grafana/tableros
+      volumes:
+        - name: fuentes
+          configMap:
+            name: grafana-fuentes
+        - name: proveedor
+          configMap:
+            name: grafana-proveedor
+        - name: tableros
+          configMap:
+            name: grafana-tableros
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana
+  namespace: inscripciones
+spec:
+  type: NodePort
+  selector:
+    app: grafana
+  ports:
+    - name: http
+      port: 3000
+      targetPort: http
+      nodePort: 30300

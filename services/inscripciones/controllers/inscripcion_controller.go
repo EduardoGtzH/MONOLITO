@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"inscripciones.com/inscripciones/auth"
 	"inscripciones.com/inscripciones/connectors"
 	"inscripciones.com/inscripciones/models"
 )
@@ -66,12 +67,17 @@ type peticionInscripcion struct {
 //	POST /inscripciones                        -> enroll
 //	GET  /inscripciones?matricula=             -> list a student's enrollments
 //	GET  /inscripciones?matricula=&historial=1 -> todas, tambien las dadas de baja
+//
+// Todo pide sesion: un alumno solo ve y mueve lo suyo (auth.ExigirAlumno).
 func (c *InscripcionController) InscripcionesHandler(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		matricula := r.URL.Query().Get("matricula")
 		if matricula == "" {
 			http.Error(w, "falta el parametro 'matricula'", http.StatusBadRequest)
+			return
+		}
+		if auth.ExigirAlumno(w, r, matricula) == nil {
 			return
 		}
 		var lista []models.Inscripcion
@@ -97,7 +103,10 @@ func (c *InscripcionController) InscripcionesHandler(w http.ResponseWriter, r *h
 			http.Error(w, "matricula y grupo_id son obligatorios", http.StatusBadRequest)
 			return
 		}
-		inscripcion, err := c.Proceso.Inscribir(p.Matricula, p.GrupoID)
+		if auth.ExigirAlumno(w, r, p.Matricula) == nil {
+			return
+		}
+		inscripcion, err := c.Proceso.Inscribir(r.Context(), p.Matricula, p.GrupoID)
 		if err != nil {
 			responderError(w, err)
 			return
@@ -129,7 +138,10 @@ func (c *InscripcionController) BajaHandler(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	if err := c.Proceso.DarDeBaja(partes[0], grupoID); err != nil {
+	if auth.ExigirAlumno(w, r, partes[0]) == nil {
+		return
+	}
+	if err := c.Proceso.DarDeBaja(r.Context(), partes[0], grupoID); err != nil {
 		responderError(w, err)
 		return
 	}

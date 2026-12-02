@@ -1,13 +1,15 @@
 import { useState, useEffect } from 'react'
 import './estilos.css'
 
-// El navegador corre en TU maquina, no dentro de la red de Docker.
-// Por eso aqui va localhost:8000 (nginx) y no http://nginx-gateway:8000.
-const API = import.meta.env.VITE_API_URL || 'http://localhost:8000'
+// Con docker compose el navegador le habla a nginx en localhost:8000. En
+// Kubernetes la pagina la sirve el mismo gateway que atiende la API, asi que
+// se construye con VITE_API_URL vacio: las rutas quedan relativas (/materias).
+const API = import.meta.env.VITE_API_URL ?? 'http://localhost:8000'
 
 const DIAS = ['LUN', 'MAR', 'MIE', 'JUE', 'VIE', 'SAB']
 const NOMBRE_DIA = { LUN: 'Lunes', MAR: 'Martes', MIE: 'Miércoles', JUE: 'Jueves', VIE: 'Viernes', SAB: 'Sábado' }
 const HORAS = Array.from({ length: 14 }, (_, i) => 7 + i) // 7:00 a 20:00
+const CARRERAS = ['Ingeniería en Sistemas', 'Ingeniería Industrial', 'Ingeniería Mecatrónica']
 
 // "07:00" -> 420. Sirve para comparar horarios y pintar el horario semanal.
 const minutos = hhmm => Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3, 5))
@@ -17,6 +19,10 @@ const seEmpalman = (a, b) =>
 // Los servicios responden sus errores en texto corto y sin acentos. Aqui se
 // convierten en mensajes para una persona.
 const MENSAJES = [
+  ['matricula o contraseña incorrecta', 'Matrícula o contraseña incorrecta.'],
+  ['usuario y contraseña son obligatorios', 'Escribe tu matrícula y tu contraseña.'],
+  ['la contraseña debe tener al menos 6 caracteres', 'La contraseña debe tener al menos 6 caracteres.'],
+  ['no tienes permiso', 'No tienes permiso para hacer esto.'],
   ['el grupo ya no tiene cupo disponible', 'Este grupo ya no tiene lugares. Puedes formarte en la lista de espera.'],
   ['el alumno ya esta inscrito en este grupo', 'Ya estás inscrito en este grupo.'],
   ['el alumno ya lleva otro grupo de esta materia', 'Ya llevas otro grupo de esta materia.'],
@@ -44,98 +50,232 @@ function humanizar(texto) {
   return texto.charAt(0).toUpperCase() + texto.slice(1)
 }
 
-const PESTANAS = [
+// La sesion (token, rol, matricula, nombre) se guarda en sessionStorage: dura
+// lo que dure la pestaña. Si el navegador no deja guardar, se queda en memoria.
+const LLAVE = 'inscripciones.sesion'
+function leerSesion() {
+  try { return JSON.parse(sessionStorage.getItem(LLAVE)) } catch { return null }
+}
+function guardarSesion(s) {
+  try { s ? sessionStorage.setItem(LLAVE, JSON.stringify(s)) : sessionStorage.removeItem(LLAVE) } catch { /* sin almacenamiento */ }
+}
+
+export default function App() {
+  const [sesion, setSesion] = useState(leerSesion)
+  const [salida, setSalida] = useState(null) // por que se cerro la sesion
+  const [bitacora, setBitacora] = useState([])
+
+  function entrar(s) { guardarSesion(s); setSesion(s); setSalida(null); setBitacora([]) }
+  function salir(motivo = null) { guardarSesion(null); setSesion(null); setSalida(motivo) }
+
+  // pedir() envuelve fetch: manda el token, y si el servidor dice 401 (sesion
+  // vencida o alterada) regresa a la pantalla de entrada. Con anotar=true
+  // guarda en la bitacora que instancia contesto (header X-Instance-Id) y el
+  // id de su traza (X-Trace-Id), para buscarla en Jaeger.
+  async function pedir(ruta, opciones = {}, anotar = false) {
+    const resp = await fetch(API + ruta, {
+      ...opciones,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(sesion ? { Authorization: 'Bearer ' + sesion.token } : {}),
+        ...(opciones.headers || {}),
+      },
+    })
+    if (anotar) {
+      const instancia = resp.headers.get('X-Instance-Id') || '—'
+      const traza = resp.headers.get('X-Trace-Id') || ''
+      setBitacora(b => [
+        { hora: new Date().toLocaleTimeString(), metodo: opciones.method || 'GET', ruta, instancia, traza, status: resp.status },
+        ...b,
+      ].slice(0, 30))
+    }
+    const texto = await resp.text()
+    if (resp.status === 401 && sesion) {
+      salir('Tu sesión terminó. Vuelve a entrar.')
+      throw new Error('Tu sesión terminó.')
+    }
+    if (!resp.ok) throw new Error(humanizar(texto.trim() || 'error ' + resp.status))
+    return texto ? JSON.parse(texto) : null
+  }
+
+  let vista
+  if (!sesion) vista = <Acceso pedir={pedir} entrar={entrar} aviso={salida} />
+  else if (sesion.rol === 'coordinacion') vista = <VistaCoordinacion pedir={pedir} bitacora={bitacora} />
+  else vista = <VistaAlumno pedir={pedir} sesion={sesion} />
+
+  return (
+    <>
+      <header className="encabezado">
+        <div className="contenido encabezado-fila">
+          <div className="marca">
+            <span className="marca-titulo">Inscripciones</span>
+            <span className="marca-sub">Servicios Escolares</span>
+          </div>
+          {sesion && (
+            <div className="sesion">
+              <span className="sesion-nombre">
+                {sesion.nombre}
+                {sesion.rol === 'alumno' && <small>{sesion.matricula}</small>}
+              </span>
+              <button className="enlace-claro" onClick={() => salir()}>Cerrar sesión</button>
+            </div>
+          )}
+        </div>
+      </header>
+      {vista}
+      <footer className="pie">
+        <div className="contenido">Servicios Escolares · Inscripción de materias</div>
+      </footer>
+    </>
+  )
+}
+
+// ================================================================ entrada
+
+function Acceso({ pedir, entrar, aviso }) {
+  const [modo, setModo] = useState('entrar') // 'entrar' | 'registro'
+  const [error, setError] = useState(null)
+  const [ocupado, setOcupado] = useState(false)
+  const [datos, setDatos] = useState({ usuario: '', password: '' })
+  const [nuevo, setNuevo] = useState({ matricula: '', nombre: '', carrera: CARRERAS[0], semestre: 1, password: '', confirmar: '' })
+
+  async function iniciar(usuario, password) {
+    const s = await pedir('/sesion', { method: 'POST', body: JSON.stringify({ usuario: usuario.trim(), password }) })
+    entrar(s)
+  }
+
+  async function enviar(e, fn) {
+    e.preventDefault()
+    setError(null); setOcupado(true)
+    try { await fn() } catch (err) { setError(err.message); setOcupado(false) }
+  }
+
+  const alEntrar = e => enviar(e, () => iniciar(datos.usuario, datos.password))
+
+  const alRegistrar = e => enviar(e, async () => {
+    if (nuevo.password !== nuevo.confirmar) throw new Error('Las contraseñas no coinciden.')
+    const { confirmar: _, ...alumno } = nuevo
+    await pedir('/alumnos', { method: 'POST', body: JSON.stringify({ ...alumno, matricula: alumno.matricula.trim(), semestre: Number(alumno.semestre) }) })
+    await iniciar(nuevo.matricula, nuevo.password)
+  })
+
+  function cambiar(m) { setModo(m); setError(null) }
+
+  return (
+    <div className="contenido cuerpo">
+      <div className="acceso">
+        <h1>Inscripción de materias</h1>
+        {aviso && !error && <p className="mensaje">{aviso}</p>}
+        {error && <p className="mensaje error">{error}</p>}
+
+        {modo === 'entrar' && (
+          <form className="panel" onSubmit={alEntrar}>
+            <h2>Iniciar sesión</h2>
+            <label className="campo">Matrícula o usuario
+              <input required autoFocus autoComplete="username" value={datos.usuario}
+                onChange={e => setDatos({ ...datos, usuario: e.target.value })} />
+            </label>
+            <label className="campo">Contraseña
+              <input required type="password" autoComplete="current-password" value={datos.password}
+                onChange={e => setDatos({ ...datos, password: e.target.value })} />
+            </label>
+            <button disabled={ocupado}>{ocupado ? 'Entrando…' : 'Entrar'}</button>
+            <p className="cambiar">¿No tienes cuenta? <button type="button" className="enlace" onClick={() => cambiar('registro')}>Crear cuenta</button></p>
+          </form>
+        )}
+
+        {modo === 'registro' && (
+          <form className="panel" onSubmit={alRegistrar}>
+            <h2>Crear cuenta</h2>
+            <label className="campo">Matrícula
+              <input required autoFocus autoComplete="username" value={nuevo.matricula}
+                onChange={e => setNuevo({ ...nuevo, matricula: e.target.value })} />
+            </label>
+            <label className="campo">Nombre completo
+              <input required autoComplete="name" value={nuevo.nombre}
+                onChange={e => setNuevo({ ...nuevo, nombre: e.target.value })} />
+            </label>
+            <div className="campos-fila">
+              <label className="campo">Carrera
+                <select value={nuevo.carrera} onChange={e => setNuevo({ ...nuevo, carrera: e.target.value })}>
+                  {CARRERAS.map(c => <option key={c}>{c}</option>)}
+                </select>
+              </label>
+              <label className="campo angosto">Semestre
+                <input type="number" min="1" max="12" value={nuevo.semestre}
+                  onChange={e => setNuevo({ ...nuevo, semestre: e.target.value })} />
+              </label>
+            </div>
+            <label className="campo">Contraseña
+              <input required type="password" minLength={6} autoComplete="new-password" value={nuevo.password}
+                onChange={e => setNuevo({ ...nuevo, password: e.target.value })} />
+            </label>
+            <label className="campo">Confirmar contraseña
+              <input required type="password" minLength={6} autoComplete="new-password" value={nuevo.confirmar}
+                onChange={e => setNuevo({ ...nuevo, confirmar: e.target.value })} />
+            </label>
+            <button disabled={ocupado}>{ocupado ? 'Creando cuenta…' : 'Crear cuenta'}</button>
+            <p className="cambiar">¿Ya tienes cuenta? <button type="button" className="enlace" onClick={() => cambiar('entrar')}>Iniciar sesión</button></p>
+          </form>
+        )}
+      </div>
+    </div>
+  )
+}
+
+// ================================================================ alumno
+// El alumno solo ve y cambia lo suyo: todas las rutas llevan SU matricula, la
+// que viene en el token. El servidor rechaza cualquier otra (403).
+
+const PESTANAS_ALUMNO = [
   ['inscripcion', 'Inscripción'],
   ['horario', 'Mi horario'],
   ['avisos', 'Avisos'],
   ['historial', 'Historial'],
-  ['coordinacion', 'Coordinación'],
-  ['sistema', 'Sistema'],
 ]
 
-export default function App() {
-  const [alumnos, setAlumnos] = useState([])
+function VistaAlumno({ pedir, sesion }) {
+  const matricula = sesion.matricula
   const [materias, setMaterias] = useState([])
-  const [matricula, setMatricula] = useState('')
   const [alumno, setAlumno] = useState(null)        // con sus materias aprobadas
   const [inscripciones, setInscripciones] = useState([])
   const [historial, setHistorial] = useState([])
   const [fila, setFila] = useState([])
   const [avisos, setAvisos] = useState([])
-  const [coordinacion, setCoordinacion] = useState([])
   const [mensaje, setMensaje] = useState(null)      // { tipo: 'ok' | 'error', texto }
-  const [bitacora, setBitacora] = useState([])
   const [busqueda, setBusqueda] = useState('')
   const [pestana, setPestana] = useState('inscripcion')
-  const [registrando, setRegistrando] = useState(false)
-  const [nuevo, setNuevo] = useState({ matricula: '', nombre: '', carrera: 'Ingeniería en Sistemas', semestre: 1 })
-
-  // pedir() envuelve fetch y anota en la bitacora (pestana Sistema) que
-  // instancia contesto, con el header X-Instance-Id. Las consultas
-  // automaticas de cada pocos segundos no se anotan.
-  async function pedir(ruta, opciones = {}, anotar = true) {
-    const resp = await fetch(API + ruta, {
-      ...opciones,
-      headers: { 'Content-Type': 'application/json', ...(opciones.headers || {}) },
-    })
-    if (anotar) {
-      const instancia = resp.headers.get('X-Instance-Id') || '—'
-      setBitacora(b => [
-        { hora: new Date().toLocaleTimeString(), metodo: opciones.method || 'GET', ruta, instancia, status: resp.status },
-        ...b,
-      ].slice(0, 30))
-    }
-    const texto = await resp.text()
-    if (!resp.ok) throw new Error(humanizar(texto.trim() || 'error ' + resp.status))
-    return texto ? JSON.parse(texto) : null
-  }
 
   const avisar = (tipo, texto) => setMensaje({ tipo, texto })
 
-  async function cargarCatalogo(anotar = true) {
+  // Todo lo del alumno. Se llama al entrar, despues de cada accion y cada 4
+  // segundos, para que aparezcan solos los avisos y la entrada desde la
+  // lista de espera (que llegan por Kafka).
+  async function cargar() {
     try {
-      const [a, m, c] = await Promise.all([
-        pedir('/alumnos', {}, anotar),
-        pedir('/materias', {}, anotar),
-        pedir('/notificaciones/coordinacion', {}, false).catch(() => []),
+      const [m, a, ins, hist, f, av] = await Promise.all([
+        pedir('/materias'),
+        pedir('/alumnos/' + matricula),
+        pedir('/inscripciones?matricula=' + matricula),
+        pedir('/inscripciones?historial=1&matricula=' + matricula),
+        pedir('/lista-espera?matricula=' + matricula),
+        pedir('/notificaciones?matricula=' + matricula).catch(() => []),
       ])
-      setAlumnos(a); setMaterias(m); setCoordinacion(c)
-    } catch {
-      avisar('error', 'No pudimos cargar la oferta académica. Intenta de nuevo en unos segundos.')
-    }
-  }
-
-  // Todo lo del alumno elegido. Se llama al elegirlo, despues de cada accion
-  // y cada 4 segundos, para que aparezcan solos los avisos y la entrada
-  // desde la lista de espera (que llegan por Kafka).
-  async function cargarAlumno(m, anotar = true) {
-    if (!m) return
-    try {
-      const [a, ins, hist, f, av] = await Promise.all([
-        pedir('/alumnos/' + m, {}, anotar),
-        pedir('/inscripciones?matricula=' + m, {}, anotar),
-        pedir('/inscripciones?historial=1&matricula=' + m, {}, false),
-        pedir('/lista-espera?matricula=' + m, {}, false),
-        pedir('/notificaciones?matricula=' + m, {}, false).catch(() => []),
-      ])
-      setAlumno(a); setInscripciones(ins); setHistorial(hist); setFila(f); setAvisos(av)
+      setMaterias(m); setAlumno(a); setInscripciones(ins); setHistorial(hist); setFila(f); setAvisos(av)
     } catch (e) { avisar('error', e.message) }
   }
 
-  useEffect(() => { cargarCatalogo() }, [])
-
   useEffect(() => {
-    if (!matricula) { setAlumno(null); return }
-    cargarAlumno(matricula)
-    const reloj = setInterval(() => { cargarAlumno(matricula, false); cargarCatalogo(false) }, 4000)
+    cargar()
+    const reloj = setInterval(cargar, 4000)
     return () => clearInterval(reloj)
   }, [matricula])
 
   // Despues de una accion: recargar ya, y otra vez en un segundo, porque la
   // devolucion de un lugar llega por Kafka un instante despues.
   async function refrescar() {
-    await Promise.all([cargarCatalogo(false), cargarAlumno(matricula, false)])
-    setTimeout(() => { cargarCatalogo(false); cargarAlumno(matricula, false) }, 1200)
+    await cargar()
+    setTimeout(cargar, 1200)
   }
 
   async function accion(texto, fn) {
@@ -161,14 +301,6 @@ export default function App() {
   const salirDeFila = (l, g) => accion(`Saliste de la lista de espera de ${g ? nombreGrupo(g) : l.materia_clave}.`, () =>
     pedir(`/lista-espera/${matricula}/${l.grupo_id}`, { method: 'DELETE' }))
 
-  async function registrar(e) {
-    e.preventDefault()
-    await accion(`Bienvenido(a), ${nuevo.nombre}. Tu matrícula ${nuevo.matricula} quedó registrada.`, () =>
-      pedir('/alumnos', { method: 'POST', body: JSON.stringify({ ...nuevo, semestre: Number(nuevo.semestre) }) }))
-    setMatricula(nuevo.matricula)
-    setRegistrando(false)
-  }
-
   // ------------------------------------------------------------ datos derivados
   const grupos = materias.flatMap(m => m.grupos.map(g => ({ ...g, materia: m })))
   const porId = Object.fromEntries(grupos.map(g => [g.id, g]))
@@ -176,7 +308,7 @@ export default function App() {
   const enFila = fila.filter(l => l.estado === 'ESPERANDO')
   const creditos = mios.reduce((s, g) => s + g.materia.creditos, 0)
   const aprobadas = alumno?.aprobadas || []
-  const nombreCorto = alumno ? alumno.nombre.split(' ')[0] : ''
+  const nombreCorto = (alumno?.nombre || sesion.nombre || '').split(' ')[0]
 
   // Que puede hacer el alumno con un grupo. Es solo una ayuda visual: quien
   // decide de verdad es la cadena de validaciones del servidor.
@@ -213,79 +345,20 @@ export default function App() {
     )
   }
 
-  // ------------------------------------------------------------ pantalla
   return (
     <>
-      <header className="encabezado">
-        <div className="contenido encabezado-fila">
-          <div className="marca">
-            <span className="marca-titulo">Inscripciones</span>
-            <span className="marca-sub">Servicios Escolares</span>
-          </div>
-          <div className="sesion">
-            <select value={matricula} onChange={e => { setMatricula(e.target.value); setMensaje(null) }}>
-              <option value="">Selecciona tu matrícula</option>
-              {alumnos.map(a => (
-                <option key={a.matricula} value={a.matricula}>{a.matricula} · {a.nombre}</option>
-              ))}
-            </select>
-            <button className="enlace-claro" onClick={() => setRegistrando(r => !r)}>
-              {registrando ? 'Cancelar' : 'Nuevo alumno'}
-            </button>
-          </div>
-        </div>
-      </header>
-
-      <nav className="pestanas">
-        <div className="contenido">
-          {PESTANAS.map(([id, texto]) => (
-            <button key={id} className={pestana === id ? 'activa' : ''} onClick={() => setPestana(id)}>
-              {texto}
-              {id === 'avisos' && avisos.length > 0 && <span className="globo">{avisos.length}</span>}
-            </button>
-          ))}
-        </div>
-      </nav>
+      <Pestanas lista={PESTANAS_ALUMNO} activa={pestana} elegir={setPestana} globos={{ avisos: avisos.length }} />
 
       <div className="contenido cuerpo">
-        {registrando && (
-          <form className="registro" onSubmit={registrar}>
-            <h2>Registro de alumno</h2>
-            <div className="campos">
-              <label>Matrícula<input required value={nuevo.matricula}
-                onChange={e => setNuevo({ ...nuevo, matricula: e.target.value })} /></label>
-              <label>Nombre completo<input required value={nuevo.nombre}
-                onChange={e => setNuevo({ ...nuevo, nombre: e.target.value })} /></label>
-              <label>Carrera<select value={nuevo.carrera} onChange={e => setNuevo({ ...nuevo, carrera: e.target.value })}>
-                <option>Ingeniería en Sistemas</option>
-                <option>Ingeniería Industrial</option>
-                <option>Ingeniería Mecatrónica</option>
-              </select></label>
-              <label>Semestre<input type="number" min="1" max="12" value={nuevo.semestre}
-                onChange={e => setNuevo({ ...nuevo, semestre: e.target.value })} /></label>
-            </div>
-            <button>Registrar</button>
-          </form>
-        )}
-
         {mensaje && <p className={'mensaje ' + mensaje.tipo}>{mensaje.texto}</p>}
 
-        {alumno && pestana !== 'coordinacion' && pestana !== 'sistema' && (
-          <div className="saludo">
-            <h1>Hola, {nombreCorto}</h1>
-            <p>{alumno.carrera} · {alumno.semestre}.º semestre · Matrícula {alumno.matricula}</p>
-          </div>
-        )}
-
-        {!alumno && pestana !== 'coordinacion' && pestana !== 'sistema' && (
-          <div className="bienvenida">
-            <h1>Inscripción de materias</h1>
-            <p>Selecciona tu matrícula en la parte superior para consultar la oferta, armar tu horario y revisar tus avisos.</p>
-          </div>
-        )}
+        <div className="saludo">
+          <h1>Hola, {nombreCorto}</h1>
+          {alumno && <p>{alumno.carrera} · {alumno.semestre}.º semestre · Matrícula {alumno.matricula}</p>}
+        </div>
 
         {/* ---------------------------------------------------- Inscripcion */}
-        {pestana === 'inscripcion' && alumno && (
+        {pestana === 'inscripcion' && (
           <div className="dos-columnas">
             <section>
               <div className="titulo-seccion">
@@ -377,7 +450,7 @@ export default function App() {
         )}
 
         {/* ---------------------------------------------------- Horario */}
-        {pestana === 'horario' && alumno && (
+        {pestana === 'horario' && (
           <section>
             <div className="titulo-seccion">
               <h2>Mi horario</h2>
@@ -400,7 +473,7 @@ export default function App() {
         )}
 
         {/* ---------------------------------------------------- Avisos */}
-        {pestana === 'avisos' && alumno && (
+        {pestana === 'avisos' && (
           <section>
             <h2>Avisos</h2>
             {avisos.length === 0 && <p className="vacio">No tienes avisos.</p>}
@@ -413,7 +486,7 @@ export default function App() {
         )}
 
         {/* ---------------------------------------------------- Historial */}
-        {pestana === 'historial' && alumno && (
+        {pestana === 'historial' && (
           <section>
             <h2>Historial de inscripciones</h2>
             {historial.length === 0 && <p className="vacio">Todavía no hay movimientos.</p>}
@@ -439,9 +512,59 @@ export default function App() {
             )}
           </section>
         )}
+      </div>
+    </>
+  )
+}
 
-        {/* ---------------------------------------------------- Coordinacion */}
-        {pestana === 'coordinacion' && (
+// ================================================================ coordinacion
+// Ve todos los grupos, los avisos de grupos llenos y, en Sistema, que
+// instancia contesto cada consulta (se actualiza sola cada 4 segundos).
+
+const PESTANAS_COORDINACION = [
+  ['grupos', 'Grupos'],
+  ['sistema', 'Sistema'],
+]
+
+function VistaCoordinacion({ pedir, bitacora }) {
+  const [materias, setMaterias] = useState([])
+  const [llenos, setLlenos] = useState([])
+  const [error, setError] = useState(null)
+  const [pestana, setPestana] = useState('grupos')
+
+  async function cargar() {
+    try {
+      const [m, c] = await Promise.all([
+        pedir('/materias', {}, true),
+        pedir('/notificaciones/coordinacion', {}, true).catch(() => []),
+      ])
+      setMaterias(m); setLlenos(c); setError(null)
+    } catch (e) { setError(e.message) }
+  }
+
+  useEffect(() => {
+    cargar()
+    const reloj = setInterval(cargar, 4000)
+    return () => clearInterval(reloj)
+  }, [])
+
+  const grupos = materias.flatMap(m => m.grupos.map(g => ({ ...g, materia: m })))
+  const ocupados = grupos.reduce((s, g) => s + g.cupo_ocupado, 0)
+  const lugares = grupos.reduce((s, g) => s + g.cupo_maximo, 0)
+
+  return (
+    <>
+      <Pestanas lista={PESTANAS_COORDINACION} activa={pestana} elegir={setPestana} globos={{ grupos: llenos.length }} />
+
+      <div className="contenido cuerpo">
+        {error && <p className="mensaje error">{error}</p>}
+
+        <div className="saludo">
+          <h1>Coordinación</h1>
+          <p>{grupos.length} grupos · {ocupados} de {lugares} lugares ocupados</p>
+        </div>
+
+        {pestana === 'grupos' && (
           <div className="dos-columnas">
             <section>
               <h2>Ocupación de grupos</h2>
@@ -454,7 +577,7 @@ export default function App() {
                         <td>{g.materia.nombre}</td>
                         <td>{g.numero}</td>
                         <td>{NOMBRE_DIA[g.dia]} {g.hora_inicio}–{g.hora_fin}</td>
-                        <td>
+                        <td className="angosta">
                           <div className="barra-cupo"><span style={{ width: `${(100 * g.cupo_ocupado) / g.cupo_maximo}%` }} /></div>
                           {g.cupo_ocupado} de {g.cupo_maximo}
                         </td>
@@ -467,16 +590,15 @@ export default function App() {
             <aside>
               <section className="panel">
                 <h2>Grupos llenos</h2>
-                {coordinacion.length === 0 && <p className="vacio">Ningún grupo se ha llenado.</p>}
+                {llenos.length === 0 && <p className="vacio">Ningún grupo se ha llenado.</p>}
                 <ul className="avisos">
-                  {coordinacion.map(a => <li key={a.id}><p>{a.mensaje}</p><time>{a.creada_en}</time></li>)}
+                  {llenos.map(a => <li key={a.id}><p>{a.mensaje}</p><time>{a.creada_en}</time></li>)}
                 </ul>
               </section>
             </aside>
           </div>
         )}
 
-        {/* ---------------------------------------------------- Sistema */}
         {pestana === 'sistema' && (
           <section>
             <h2>Peticiones recientes</h2>
@@ -484,7 +606,7 @@ export default function App() {
             {bitacora.length > 0 && (
               <div className="desliza">
                 <table className="tabla">
-                  <thead><tr><th>Hora</th><th>Petición</th><th>Atendió</th><th>Estado</th></tr></thead>
+                  <thead><tr><th>Hora</th><th>Petición</th><th>Atendió</th><th>Estado</th><th>Traza</th></tr></thead>
                   <tbody>
                     {bitacora.map((b, i) => (
                       <tr key={i}>
@@ -492,6 +614,7 @@ export default function App() {
                         <td><code>{b.metodo} {b.ruta}</code></td>
                         <td><strong>{b.instancia}</strong></td>
                         <td>{b.status}</td>
+                        <td><code title={b.traza}>{b.traza ? b.traza.slice(0, 12) + '…' : '—'}</code></td>
                       </tr>
                     ))}
                   </tbody>
@@ -501,10 +624,23 @@ export default function App() {
           </section>
         )}
       </div>
-
-      <footer className="pie">
-        <div className="contenido">Servicios Escolares · Inscripción de materias</div>
-      </footer>
     </>
+  )
+}
+
+// ================================================================ comun
+
+function Pestanas({ lista, activa, elegir, globos = {} }) {
+  return (
+    <nav className="pestanas">
+      <div className="contenido">
+        {lista.map(([id, texto]) => (
+          <button key={id} className={activa === id ? 'activa' : ''} onClick={() => elegir(id)}>
+            {texto}
+            {globos[id] > 0 && <span className="globo">{globos[id]}</span>}
+          </button>
+        ))}
+      </div>
+    </nav>
   )
 }

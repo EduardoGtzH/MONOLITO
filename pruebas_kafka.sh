@@ -47,7 +47,7 @@ espera_log() {
     return 1
 }
 
-campo_grupo() { curl -s "$GW/grupos/$1" | python3 -c "import sys,json; print(json.load(sys.stdin)['$2'])" 2>/dev/null; }
+campo_grupo() { api "$GW/grupos/$1" | python3 -c "import sys,json; print(json.load(sys.stdin)['$2'])" 2>/dev/null; }
 cupo_db() {
     docker compose exec -T db psql -U "$PGUSER" -d materias_db -Atc \
         "SELECT cupo_ocupado FROM grupos WHERE id = $1" 2>/dev/null | tr -d '\r'
@@ -60,7 +60,16 @@ espera_cupo() {
     done
     return 1
 }
-http() { curl -s -o /dev/null -w "%{http_code}" "$@"; }
+# Las pruebas entran como coordinacion: puede consultar y mover a cualquier
+# alumno y apartar o liberar lugares a mano. Sin token la API contesta 401.
+TOKEN=""
+sesion() {
+    curl -s -X POST "$GW/sesion" -H "Content-Type: application/json" \
+        -d "{\"usuario\":\"$1\",\"password\":\"$2\"}" \
+        | python3 -c "import sys,json; print(json.load(sys.stdin)['token'])" 2>/dev/null
+}
+api()  { curl -s -H "Authorization: Bearer $TOKEN" "$@"; }
+http() { curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $TOKEN" "$@"; }
 
 # nginx resuelve los nombres de los backends SOLO al arrancar. Si despues se
 # recrean o reinician los servicios, sus IPs pueden cambiar, y nginx sigue
@@ -97,6 +106,15 @@ if ! asegurar_gateway; then
     echo -e "${ROJO}nginx no llega a los servicios en $GW. Revisa: docker compose ps${NC}"
     exit 1
 fi
+COORD_USUARIO="${COORDINACION_USUARIO:-coordinacion}"
+TOKEN=$(sesion "$COORD_USUARIO" "${COORDINACION_PASSWORD:-coordinacion2026}")
+if [[ -z "$TOKEN" ]]; then
+    echo -e "${ROJO}No se pudo iniciar sesion como $COORD_USUARIO. Revisa COORDINACION_PASSWORD en .env${NC}"
+    exit 1
+fi
+echo -e "${GRIS}Sesion de coordinacion iniciada. Para repetir a mano los curl de abajo:${NC}"
+cmd "TOKEN=\$(curl -s -X POST $GW/sesion -d '{\"usuario\":\"$COORD_USUARIO\",\"password\":\"...\"}' | python3 -c 'import sys,json; print(json.load(sys.stdin)[\"token\"])')"
+cmd "curl -H \"Authorization: Bearer \$TOKEN\" ..."
 
 # ---------------------------------------------------------------------------
 titulo "1. Topicos: 5, con 3 particiones cada uno"
@@ -146,9 +164,9 @@ done
 
 # ---------------------------------------------------------------------------
 titulo "3. alumnos.registrados: alumnos publica, notificaciones consume"
-cmd "curl -X POST $GW/alumnos -d '{\"matricula\":\"$MAT\",\"nombre\":\"Prueba Kafka\",...}'"
+cmd "curl -X POST $GW/alumnos -d '{\"matricula\":\"$MAT\",\"nombre\":\"Prueba Kafka\",...,\"password\":\"alumno2026\"}'"
 c=$(http -X POST "$GW/alumnos" -H "Content-Type: application/json" \
-    -d "{\"matricula\":\"$MAT\",\"nombre\":\"Prueba Kafka\",\"carrera\":\"Ingeniería en Sistemas\",\"semestre\":1}")
+    -d "{\"matricula\":\"$MAT\",\"nombre\":\"Prueba Kafka\",\"carrera\":\"Ingeniería en Sistemas\",\"semestre\":1,\"password\":\"alumno2026\"}")
 if [[ "$c" == 201 ]]; then pasa "alumno $MAT registrado (201)"; else falla "POST /alumnos devolvio $c"; fi
 if espera_log "($MAT)" 15 "${NOTIF[@]}"; then
     pasa "notificaciones recibio el evento"
@@ -243,7 +261,7 @@ fi
 # ---------------------------------------------------------------------------
 titulo "7. grupos.llenos: materias avisa cuando se ocupa el ultimo lugar"
 G=2
-read -r ocupado maximo nombre < <(curl -s "$GW/grupos/$G" | python3 -c \
+read -r ocupado maximo nombre < <(api "$GW/grupos/$G" | python3 -c \
     "import sys,json; g=json.load(sys.stdin); print(g['cupo_ocupado'], g['cupo_maximo'], g['materia_clave']+'-'+g['numero'])" 2>/dev/null)
 if [[ -z "$ocupado" || -z "$maximo" ]]; then
     falla "no se pudo leer el grupo $G"
@@ -322,9 +340,9 @@ titulo "9. Lista de espera: una baja mete al primero de la fila"
 #        -> lugares.liberados -> inscripciones inscribe al primero de la fila
 #        -> inscripciones.creadas -> notificaciones avisa
 G=4   # TC2027-02: 2 lugares, viene lleno
-read -r ocupado maximo < <(curl -s "$GW/grupos/$G" | python3 -c \
+read -r ocupado maximo < <(api "$GW/grupos/$G" | python3 -c \
     "import sys,json; g=json.load(sys.stdin); print(g['cupo_ocupado'], g['cupo_maximo'])" 2>/dev/null)
-en_fila=$(curl -s "$GW/lista-espera?grupo_id=$G" | python3 -c "import sys,json; print(len(json.load(sys.stdin)))" 2>/dev/null)
+en_fila=$(api "$GW/lista-espera?grupo_id=$G" | python3 -c "import sys,json; print(len(json.load(sys.stdin)))" 2>/dev/null)
 dueno=$(docker compose exec -T db psql -U "$PGUSER" -d inscripciones_db -Atc \
     "SELECT matricula FROM inscripciones WHERE grupo_id = $G AND estado = 'ACTIVA' ORDER BY id LIMIT 1" 2>/dev/null | tr -d '\r')
 if [[ "$ocupado" != "$maximo" || "$en_fila" != 0 || -z "$dueno" ]]; then
@@ -340,7 +358,7 @@ else
     http -X DELETE "$GW/inscripciones/$dueno/$G" > /dev/null
     entro=""
     for _ in $(seq 1 40); do
-        entro=$(curl -s "$GW/inscripciones?matricula=$MAT" | python3 -c \
+        entro=$(api "$GW/inscripciones?matricula=$MAT" | python3 -c \
             "import sys,json; print(any(i['grupo_id'] == $G for i in json.load(sys.stdin)))" 2>/dev/null)
         [[ "$entro" == True ]] && break
         sleep 0.5

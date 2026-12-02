@@ -1,6 +1,7 @@
 package connectors
 
 import (
+	"context"
 	"time"
 
 	"github.com/google/uuid"
@@ -28,7 +29,7 @@ func NewEventosConnector(brokers []string) *EventosConnector {
 // InscripcionCreada publica en inscripciones.creadas. La clave es la
 // matricula: los eventos de un mismo alumno caen en la misma particion y se
 // leen en orden. desdeLista dice si entro solo desde la lista de espera.
-func (c *EventosConnector) InscripcionCreada(id int, matricula string, grupoID int, clave string, desdeLista bool) error {
+func (c *EventosConnector) InscripcionCreada(ctx context.Context, id int, matricula string, grupoID int, clave string, desdeLista bool) error {
 	evento := events.InscripcionCreada{
 		EventoID:         uuid.NewString(),
 		InscripcionID:    id,
@@ -38,11 +39,11 @@ func (c *EventosConnector) InscripcionCreada(id int, matricula string, grupoID i
 		DesdeListaEspera: desdeLista,
 		Fecha:            time.Now().UTC(),
 	}
-	return kafkax.Publish(c.creadas, matricula, evento)
+	return kafkax.Publish(ctx, c.creadas, matricula, evento)
 }
 
 // InscripcionCancelada publica en inscripciones.canceladas.
-func (c *EventosConnector) InscripcionCancelada(id int, matricula string, grupoID int, clave string) error {
+func (c *EventosConnector) InscripcionCancelada(ctx context.Context, id int, matricula string, grupoID int, clave string) error {
 	evento := events.InscripcionCancelada{
 		EventoID:      uuid.NewString(),
 		InscripcionID: id,
@@ -51,7 +52,7 @@ func (c *EventosConnector) InscripcionCancelada(id int, matricula string, grupoI
 		MateriaClave:  clave,
 		Fecha:         time.Now().UTC(),
 	}
-	return kafkax.Publish(c.canceladas, matricula, evento)
+	return kafkax.Publish(ctx, c.canceladas, matricula, evento)
 }
 
 // Close manda lo que quede pendiente. Se llama al apagar el servicio.

@@ -2,12 +2,17 @@ package connectors
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"time"
+
+	"inscripciones.com/inscripciones/auth"
+	"inscripciones.com/inscripciones/mtls"
+	"inscripciones.com/inscripciones/observabilidad"
 )
 
 var (
@@ -44,8 +49,9 @@ type GrupoRemoto struct {
 }
 
 // ServiciosConnector holds the base URLs of the services this one depends on.
-// In production both point at the load balancer, so this service never knows
-// which concrete instance answered.
+// Con docker compose apuntan al gateway (nginx); en Kubernetes, al Service de
+// cada uno (https://alumnos:8443), que reparte entre sus pods. En los dos
+// casos este servicio nunca sabe que instancia contesto.
 type ServiciosConnector struct {
 	AlumnosURL  string
 	MateriasURL string
@@ -58,18 +64,28 @@ func NewServiciosConnector(alumnosURL, materiasURL string) *ServiciosConnector {
 		MateriasURL: materiasURL,
 		// A timeout is mandatory: without it a hung service would block this
 		// goroutine forever and eventually exhaust the whole service.
-		Client: &http.Client{Timeout: 5 * time.Second},
+		//
+		// El transporte lleva el certificado del servicio (mTLS) y agrega el
+		// header traceparent de cada llamada (trazas).
+		Client: &http.Client{
+			Timeout:   5 * time.Second,
+			Transport: observabilidad.Transporte(mtls.Transporte()),
+		},
 	}
 }
 
 // pedir performs the request and decodes the JSON body into destino.
 // notFound is returned when the remote answers 404, so the caller can tell
 // "does not exist" apart from "service is down".
-func (c *ServiciosConnector) pedir(metodo, url string, destino interface{}, notFound error) error {
-	req, err := http.NewRequest(metodo, url, bytes.NewReader(nil))
+//
+// ctx trae la traza de la peticion original. El token de servicio le dice
+// al otro lado que quien pide es inscripciones, no un alumno.
+func (c *ServiciosConnector) pedir(ctx context.Context, metodo, url string, destino interface{}, notFound error) error {
+	req, err := http.NewRequestWithContext(ctx, metodo, url, bytes.NewReader(nil))
 	if err != nil {
 		return err
 	}
+	req.Header.Set("Authorization", "Bearer "+auth.TokenServicio("inscripciones"))
 
 	resp, err := c.Client.Do(req)
 	if err != nil {
@@ -94,19 +110,19 @@ func (c *ServiciosConnector) pedir(metodo, url string, destino interface{}, notF
 	}
 }
 
-func (c *ServiciosConnector) GetAlumno(matricula string) (*AlumnoRemoto, error) {
+func (c *ServiciosConnector) GetAlumno(ctx context.Context, matricula string) (*AlumnoRemoto, error) {
 	var alumno AlumnoRemoto
 	url := fmt.Sprintf("%s/alumnos/%s", c.AlumnosURL, matricula)
-	if err := c.pedir(http.MethodGet, url, &alumno, ErrAlumnoNoEncontrado); err != nil {
+	if err := c.pedir(ctx, http.MethodGet, url, &alumno, ErrAlumnoNoEncontrado); err != nil {
 		return nil, err
 	}
 	return &alumno, nil
 }
 
-func (c *ServiciosConnector) GetGrupo(id int) (*GrupoRemoto, error) {
+func (c *ServiciosConnector) GetGrupo(ctx context.Context, id int) (*GrupoRemoto, error) {
 	var grupo GrupoRemoto
 	url := fmt.Sprintf("%s/grupos/%d", c.MateriasURL, id)
-	if err := c.pedir(http.MethodGet, url, &grupo, ErrGrupoNoEncontrado); err != nil {
+	if err := c.pedir(ctx, http.MethodGet, url, &grupo, ErrGrupoNoEncontrado); err != nil {
 		return nil, err
 	}
 	return &grupo, nil
@@ -114,12 +130,12 @@ func (c *ServiciosConnector) GetGrupo(id int) (*GrupoRemoto, error) {
 
 // ApartarLugar claims a seat in the materias service. That service owns the
 // seat counter, so it is the one that guards it against overbooking.
-func (c *ServiciosConnector) ApartarLugar(id int) error {
+func (c *ServiciosConnector) ApartarLugar(ctx context.Context, id int) error {
 	url := fmt.Sprintf("%s/grupos/%d/apartar", c.MateriasURL, id)
-	return c.pedir(http.MethodPost, url, nil, ErrGrupoNoEncontrado)
+	return c.pedir(ctx, http.MethodPost, url, nil, ErrGrupoNoEncontrado)
 }
 
-func (c *ServiciosConnector) LiberarLugar(id int) error {
+func (c *ServiciosConnector) LiberarLugar(ctx context.Context, id int) error {
 	url := fmt.Sprintf("%s/grupos/%d/liberar", c.MateriasURL, id)
-	return c.pedir(http.MethodPost, url, nil, ErrGrupoNoEncontrado)
+	return c.pedir(ctx, http.MethodPost, url, nil, ErrGrupoNoEncontrado)
 }

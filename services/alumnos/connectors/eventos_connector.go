@@ -1,6 +1,7 @@
 package connectors
 
 import (
+	"context"
 	"time"
 
 	"github.com/google/uuid"
@@ -24,7 +25,7 @@ func NewEventosConnector(brokers []string) *EventosConnector {
 }
 
 // AlumnoRegistrado publica en alumnos.registrados. La clave es la matricula.
-func (c *EventosConnector) AlumnoRegistrado(matricula, nombre, carrera string, semestre int) error {
+func (c *EventosConnector) AlumnoRegistrado(ctx context.Context, matricula, nombre, carrera string, semestre int) error {
 	evento := events.AlumnoRegistrado{
 		EventoID:  uuid.NewString(),
 		Matricula: matricula,
@@ -33,7 +34,7 @@ func (c *EventosConnector) AlumnoRegistrado(matricula, nombre, carrera string, s
 		Semestre:  semestre,
 		Fecha:     time.Now().UTC(),
 	}
-	return kafkax.Publish(c.registrados, matricula, evento)
+	return kafkax.Publish(ctx, c.registrados, matricula, evento)
 }
 
 // Close manda lo que quede pendiente. Se llama al apagar el servicio.

@@ -1,10 +1,21 @@
 package models
 
 import (
+	"context"
 	"errors"
 	"log"
 
 	"inscripciones.com/inscripciones/connectors"
+	"inscripciones.com/inscripciones/observabilidad"
+)
+
+// Metricas de negocio: Grafana grafica cuantas inscripciones y bajas hay.
+var (
+	inscripcionesCreadas = observabilidad.NuevoContador("inscripciones_creadas_total",
+		"Inscripciones guardadas.", "origen")
+	inscripcionesRechazadas = observabilidad.NuevoContador("inscripciones_rechazadas_total",
+		"Inscripciones que no pasaron la cadena de reglas.", "origen")
+	bajas = observabilidad.NuevoContador("bajas_total", "Bajas registradas.")
 )
 
 // Proceso orchestrates enrollment across the three services.
@@ -16,8 +27,9 @@ type Proceso struct {
 	Reglas    Reglas
 }
 
-func (p *Proceso) contexto(matricula string, grupoID int) *Contexto {
+func (p *Proceso) contexto(peticion context.Context, matricula string, grupoID int) *Contexto {
 	return &Contexto{
+		peticion:  peticion,
 		Matricula: matricula,
 		GrupoID:   grupoID,
 		model:     p.Model,
@@ -28,8 +40,8 @@ func (p *Proceso) contexto(matricula string, grupoID int) *Contexto {
 }
 
 // Inscribir es la inscripcion que pide el alumno (POST /inscripciones).
-func (p *Proceso) Inscribir(matricula string, grupoID int) (*Inscripcion, error) {
-	return p.inscribir(matricula, grupoID, false)
+func (p *Proceso) Inscribir(peticion context.Context, matricula string, grupoID int) (*Inscripcion, error) {
+	return p.inscribir(peticion, matricula, grupoID, false)
 }
 
 // inscribir runs the validation chain, claims the seat in the materias
@@ -42,21 +54,32 @@ func (p *Proceso) Inscribir(matricula string, grupoID int) (*Inscripcion, error)
 //
 // desdeLista es true cuando quien inscribe no es el alumno sino la lista de
 // espera, al liberarse un lugar (ver AtenderFila).
-func (p *Proceso) inscribir(matricula string, grupoID int, desdeLista bool) (*Inscripcion, error) {
-	ctx := p.contexto(matricula, grupoID)
+func (p *Proceso) inscribir(peticion context.Context, matricula string, grupoID int, desdeLista bool) (*Inscripcion, error) {
+	origen := "alumno"
+	if desdeLista {
+		origen = "lista_espera"
+	}
 
-	if err := Validar(ctx); err != nil {
+	// La cadena de reglas es un span propio: en Jaeger se ven adentro las
+	// llamadas que hizo a alumnos y materias.
+	ctxReglas, span := observabilidad.IniciarSpan(peticion, "cadena de reglas", observabilidad.Interno)
+	ctx := p.contexto(ctxReglas, matricula, grupoID)
+	err := Validar(ctx)
+	span.Error(err)
+	span.Terminar()
+	if err != nil {
+		inscripcionesRechazadas.Inc(origen)
 		return nil, err
 	}
 
-	if err := p.Connector.ApartarLugar(grupoID); err != nil {
+	if err := p.Connector.ApartarLugar(peticion, grupoID); err != nil {
 		return nil, err
 	}
 
 	inscripcion, err := p.Model.Create(matricula, grupoID, ctx.Grupo.MateriaClave)
 	if err != nil {
 		log.Printf("insert fallido, liberando lugar del grupo %d: %v", grupoID, err)
-		if errLib := p.Connector.LiberarLugar(grupoID); errLib != nil {
+		if errLib := p.Connector.LiberarLugar(peticion, grupoID); errLib != nil {
 			log.Printf("ADVERTENCIA: no se pudo liberar el lugar: %v", errLib)
 		}
 		return nil, err
@@ -70,7 +93,8 @@ func (p *Proceso) inscribir(matricula string, grupoID int, desdeLista bool) (*In
 
 	// La inscripcion ya esta guardada. El evento es un aviso para quien le
 	// interese: si Kafka falla, la inscripcion no se deshace.
-	err = p.Eventos.InscripcionCreada(inscripcion.ID, matricula, grupoID,
+	inscripcionesCreadas.Inc(origen)
+	err = p.Eventos.InscripcionCreada(peticion, inscripcion.ID, matricula, grupoID,
 		inscripcion.MateriaClave, desdeLista)
 	if err != nil {
 		log.Printf("ADVERTENCIA: inscripcion %d guardada, pero Kafka no confirmo el evento (puede llegar tarde o perderse): %v",
@@ -86,13 +110,14 @@ func (p *Proceso) inscribir(matricula string, grupoID int, desdeLista bool) (*In
 // Ventaja: si materias esta caido, la baja no falla ni se pierde; el evento
 // espera en Kafka y se procesa cuando materias regresa. Costo: por un
 // instante el lugar todavia se ve ocupado (consistencia eventual).
-func (p *Proceso) DarDeBaja(matricula string, grupoID int) error {
+func (p *Proceso) DarDeBaja(peticion context.Context, matricula string, grupoID int) error {
 	inscripcion, err := p.Model.Baja(matricula, grupoID)
 	if err != nil {
 		return err
 	}
+	bajas.Inc()
 
-	err = p.Eventos.InscripcionCancelada(inscripcion.ID, matricula, grupoID,
+	err = p.Eventos.InscripcionCancelada(peticion, inscripcion.ID, matricula, grupoID,
 		inscripcion.MateriaClave)
 	if err != nil {
 		log.Printf("ADVERTENCIA: baja %d registrada, pero Kafka no confirmo el evento; si se perdio, el lugar no se devuelve: %v",
@@ -104,8 +129,8 @@ func (p *Proceso) DarDeBaja(matricula string, grupoID int) error {
 // Formar pone al alumno en la lista de espera de un grupo lleno. Pasa por
 // casi la misma cadena que inscribir: si no podria inscribirse (empalme,
 // prerrequisito...), tampoco tiene sentido que espere un lugar.
-func (p *Proceso) Formar(matricula string, grupoID int) (*Lugar, error) {
-	ctx := p.contexto(matricula, grupoID)
+func (p *Proceso) Formar(peticion context.Context, matricula string, grupoID int) (*Lugar, error) {
+	ctx := p.contexto(peticion, matricula, grupoID)
 	if err := ValidarFila(ctx); err != nil {
 		return nil, err
 	}
@@ -124,7 +149,7 @@ func (p *Proceso) Formar(matricula string, grupoID int) (*Lugar, error) {
 //
 // Regresar error significa "algo de infraestructura fallo, reintentalo"
 // (por ejemplo, materias no contesto): kafkax vuelve a entregar el evento.
-func (p *Proceso) AtenderFila(grupoID int) error {
+func (p *Proceso) AtenderFila(peticion context.Context, grupoID int) error {
 	for {
 		primero, err := p.Fila.Primero(grupoID)
 		if err != nil {
@@ -134,7 +159,7 @@ func (p *Proceso) AtenderFila(grupoID int) error {
 			return nil // nadie esperando
 		}
 
-		_, err = p.inscribir(primero.Matricula, grupoID, true)
+		_, err = p.inscribir(peticion, primero.Matricula, grupoID, true)
 		switch {
 		case err == nil:
 			log.Printf("[fila] %s entro al grupo %d desde la lista de espera",

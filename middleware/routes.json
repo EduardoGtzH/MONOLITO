@@ -2,7 +2,8 @@
   "servicios": {
     "alumnos": {
       "prefijos": [
-        "/alumnos"
+        "/alumnos",
+        "/sesion"
       ],
       "instancias": [
         "http://alumnos-1:8080",

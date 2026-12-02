@@ -5,7 +5,11 @@ microservicios en Go. nginx funciona como reverse proxy y load balancer, Consul 
 registro de servicios con health checks, y Kafka lleva los eventos entre servicios de
 forma asíncrona. En paralelo corre un load balancer escrito a mano en Go, para comparar.
 
-**19 contenedores:** 1 frontend, 1 nginx gateway, 1 load balancer de Go, 1 middleware,
+Corre de dos formas: con **docker compose** (las entregas parciales) y en **Kubernetes**
+con mTLS y observabilidad (la entrega final, ver
+[Entrega final: Kubernetes](#entrega-final-kubernetes)).
+
+**Con docker compose, 19 contenedores:** 1 frontend, 1 nginx gateway, 1 load balancer de Go, 1 middleware,
 1 Consul, 1 Kafka, 1 kafka-init (crea los tópicos y termina), 11 instancias de servicio
 (3 de alumnos, 3 de materias, 3 de inscripciones y 2 de notificaciones) y 1 base de datos.
 
@@ -22,6 +26,252 @@ Cada entrega se acumula sobre la anterior; nada se reemplazó.
 | Consul | Registro y borrado automáticos en Consul, health checks, Consul en su propio contenedor |
 | Kafka | Cola de mensajería asíncrona: 4 tópicos, una cola (consumer group) por servicio que consume, servicio nuevo de notificaciones |
 | Mejoras de uso | Lista de espera (por Kafka), avisos visibles para el alumno, reglas nuevas (créditos, prerrequisitos, periodo), historial, frontend nuevo, 200 alumnos de prueba, `simulacro.sh` y `verificar_consistencia.sh` |
+| Inicio de sesión | Contraseñas con hash, token firmado que cada servicio comprueba por su cuenta, permisos por rol. El alumno solo ve lo suyo; coordinación tiene su propia vista. Solo biblioteca estándar de Go |
+| **Final: Kubernetes** | Todo en un cluster de Minikube: 3 réplicas por microservicio, **mTLS** entre todas las piezas (servicios, gateway, Kafka, Postgres, Prometheus, Jaeger) y los **tres pilares de la observabilidad** (logs en Loki, métricas en Prometheus, trazas en Jaeger, todo en Grafana). Ver [Entrega final: Kubernetes](#entrega-final-kubernetes) |
+
+---
+
+## Entrega final: Kubernetes
+
+El mismo sistema corre en un cluster de Kubernetes (Minikube), con lo que pide la entrega
+final. La documentación técnica y el diagrama de componentes están en
+[`docs/Docs_0261687_Eduardo_Gutierrez_Huerta.pdf`](docs/Docs_0261687_Eduardo_Gutierrez_Huerta.pdf)
+(el diagrama solo: [`docs/diagrama-componentes.svg`](docs/diagrama-componentes.svg)).
+
+Lo que pide la entrega final:
+
+| Requisito | Cómo se cumple |
+|---|---|
+| 3 microservicios con 3 réplicas | `alumnos`, `materias`, `inscripciones` (y también `notificaciones`): un Deployment con `replicas: 3` cada uno. Kubernetes crea un ReplicaSet que mantiene 3 pods vivos; si uno muere, crea otro |
+| Comunicación segura vía mTLS | Una CA propia firma un certificado por componente (`k8s/certs.sh`, como `K8_Lab` de la clase). Cada servicio exige el certificado del que llama y presenta el suyo: gateway → servicios, servicio → servicio, servicios → Kafka, servicios → Postgres, Prometheus → servicios, servicios → Jaeger |
+| Logs | Cada servicio escribe una línea JSON por evento con su `trace_id`. Grafana Alloy los junta de todos los pods y los manda a **Loki** |
+| Métricas | Cada servicio expone `GET /metrics` (formato de Prometheus, escrito con la biblioteca estándar). **Prometheus** lo lee cada 15 s de los 12 pods |
+| Trazas | Cada petición y cada evento de Kafka es un *span*; el id de la traza viaja en el header `traceparent` (W3C) por HTTP **y dentro de los mensajes de Kafka**. **Jaeger** junta los spans |
+| Todo en un lugar | **Grafana** con el tablero "Inscripciones" ya cargado; de un log se salta a su traza en un clic |
+
+```
+                         navegador
+                             │ HTTP  http://<minikube ip>:30080
+                ┌────────────▼────────────┐
+                │ gateway (nginx) x2      │ ── mTLS ──> frontend x1 (la página)
+                └────────────┬────────────┘
+                             │ mTLS (Services de Kubernetes: alumnos:8443, ...)
+      ┌──────────────┬───────┴───────┬──────────────────┐
+      ▼              ▼               ▼                  ▼
+  alumnos x3     materias x3   inscripciones x3   notificaciones x3
+      │  ▲           │  ▲         │   │  ▲              │
+      │  └── mTLS ───┼──┴─────────┘   │  │              │
+      │              │                │  │              │
+      ├──── mTLS ────┴──── Postgres (4 bases, hostssl + certificado de cliente)
+      └──── mTLS ──────── Kafka (5 tópicos, listener SSL con ssl.client.auth=required)
+
+  Observabilidad:  pods ──/metrics (mTLS)──> Prometheus ─┐
+                   pods ──spans (mTLS)─────> Jaeger ─────┼──> Grafana
+                   pods ──logs (API de k8s)─> Alloy ──> Loki ┘
+```
+
+### Qué cambia respecto a docker compose
+
+| | docker compose | Kubernetes |
+|---|---|---|
+| Réplicas | 3 contenedores declarados a mano (`alumnos-1`, `-2`, `-3`) | `replicas: 3`; el ReplicaSet las mantiene |
+| Descubrimiento | Consul y el middleware propio | Services de Kubernetes + DNS (`alumnos` → los 3 pods). Consul, el middleware y el balanceador de Go no se despliegan: su trabajo lo hace la plataforma |
+| Balanceo | nginx con una lista fija de instancias | nginx manda al Service y Kubernetes reparte; los pods pueden cambiar de IP sin reiniciar nginx |
+| Salud | Consul consulta `/heartbeat` | *readiness* y *liveness probes* en `/heartbeat` (puerto 8081, sin TLS: el kubelet no tiene certificado) |
+| Comunicación | HTTP y Kafka sin cifrar | Todo con TLS 1.3 mutuo |
+| Configuración | `.env` y `docker-compose.yml` | Secrets (certificados, contraseñas) y ConfigMaps (configs, SQL inicial) |
+| Observabilidad | `docker compose logs` | Logs, métricas y trazas centralizados |
+
+El código de los servicios es el mismo en los dos: el comportamiento lo cambian variables
+de entorno (`MTLS=1`, `PUERTO=8443`, `LOG_FORMATO=json`, `ZIPKIN_URL`...). Con docker
+compose todo sigue funcionando como en las entregas anteriores.
+
+### Levantarlo
+
+Requisitos: Docker funcionando (`./setup.sh` ya lo deja listo), 6 GB de RAM y 2 CPUs.
+Antes, apaga docker compose para que no compitan por la memoria (el script lo hace solo).
+
+```bash
+./k8s/desplegar.sh            # la primera vez tarda ~10 min (descarga imágenes)
+./k8s/pruebas_k8s.sh          # comprueba todo lo de la entrega final
+```
+
+`desplegar.sh` instala `kubectl` y `minikube` si faltan, arranca Minikube (4 GB, driver
+docker), construye las imágenes **dentro** de Minikube (`imagePullPolicy: Never`, como en
+el Makefile de `K8_Lab`), crea los certificados y los Secrets, carga las configuraciones
+como ConfigMaps y aplica los manifiestos en orden. Al final imprime:
+
+| Qué | Dirección |
+|---|---|
+| La aplicación | `http://<minikube ip>:30080` |
+| Grafana (métricas y logs) | `http://<minikube ip>:30300` |
+| Jaeger (trazas) | `http://<minikube ip>:30686` |
+| Prometheus | `http://<minikube ip>:30090` |
+
+Otras opciones: `--limpio` (borra todo y empieza con la base de datos nueva), `--borrar`
+(borra el namespace) y `--urls` (solo imprime las direcciones).
+
+Comandos útiles:
+
+```bash
+kubectl get pods -o wide                       # los pods y en qué nodo están
+kubectl get deploy,rs,svc                      # Deployments, ReplicaSets y Services
+kubectl logs -l app=materias --prefix -f       # logs de las 3 réplicas de materias
+kubectl delete pod <un pod de materias>        # el ReplicaSet crea otro al momento
+kubectl scale deployment materias --replicas=4 # más réplicas
+minikube dashboard                             # interfaz web de Kubernetes
+```
+
+### Los archivos
+
+```
+k8s/
+├── certs.sh                 CA y un certificado por componente (en k8s/certs/, fuera de git)
+├── desplegar.sh             todo el despliegue, paso a paso
+├── pruebas_k8s.sh           comprobaciones de la entrega final
+├── manifiestos/
+│   ├── 00-namespace.yaml    namespace "inscripciones"
+│   ├── 10-postgres.yaml     Postgres con TLS y disco persistente
+│   ├── 20-kafka.yaml        Kafka KRaft con TLS y el Job que crea los tópicos
+│   ├── 30..33-*.yaml        los 4 servicios: Deployment (3 réplicas) + Service
+│   ├── 40-frontend.yaml     la página web
+│   ├── 41-gateway.yaml      nginx de entrada (NodePort 30080)
+│   └── 50..54-*.yaml        Prometheus, Loki, Alloy, Jaeger y Grafana
+└── config/                  lo que va en los ConfigMaps
+    ├── gateway-nginx.conf   rutas y proxy_ssl_* (mTLS hacia los servicios)
+    ├── frontend-nginx.conf  la página, con ssl_verify_client
+    ├── pg_hba.conf          Postgres: solo hostssl con clientcert
+    ├── kafka-cliente.properties
+    ├── prometheus.yml       qué leer y con qué certificado
+    ├── loki.yaml, config.alloy, jaeger.yaml
+    └── grafana-*            fuentes de datos y el tablero
+```
+
+### mTLS en detalle
+
+**Los certificados.** `k8s/certs.sh` crea una CA (`ca.crt`) y con ella firma un
+certificado por componente: `alumnos`, `materias`, `inscripciones`, `notificaciones`,
+`gateway`, `frontend`, `postgres`, `kafka`, `prometheus`, `jaeger` y `kafka-admin`. Cada uno
+lleva su nombre en el CN y, como nombres alternativos (SAN), los nombres DNS con que lo
+buscan los demás (`materias`, `materias.inscripciones.svc.cluster.local`). Sirven para
+atender y para llamar (`serverAuth` y `clientAuth`). `desplegar.sh` los guarda en un
+Secret por componente (`tls-materias`...) y cada pod lo monta en `/etc/tls`.
+
+**Los servicios de Go** (`services/*/mtls/mtls.go`, solo biblioteca estándar):
+
+- Como servidor: `tls.RequireAndVerifyClientCert` con la CA del proyecto. Sin certificado
+  la conexión ni se abre.
+- Además revisan **quién** es el cliente: `MTLS_CLIENTES` dice qué CN pueden llamar.
+  `materias` acepta a `gateway`, `inscripciones` y `prometheus`; si `notificaciones`
+  intenta llamarlo, aunque su certificado sea válido, se rechaza.
+- Como cliente (inscripciones → alumnos/materias, todos → Kafka, Jaeger y Postgres):
+  presentan su certificado y validan que el del servidor diga el nombre al que llaman.
+
+**nginx** (`gateway-nginx.conf`): `proxy_ssl_certificate` (se presenta como `gateway`),
+`proxy_ssl_trusted_certificate` + `proxy_ssl_verify on` (exige que el servicio pruebe quién
+es). El frontend tiene `ssl_verify_client on`: solo el gateway le pide la página.
+
+**Kafka**: listener `INTERNO` con protocolo SSL y `ssl.client.auth=required`, con los PEM
+del Secret. Los servicios se conectan con `kafka-go` usando el mismo `tls.Config`.
+
+**Postgres**: `ssl=on` y un `pg_hba.conf` donde la única regla por red es
+`hostssl ... scram-sha-256 clientcert=verify-ca`: hace falta TLS, contraseña **y**
+certificado. Los servicios usan `sslmode=verify-full`. En vivo se ve con:
+
+```bash
+kubectl exec deploy/postgres -- psql -U admin -d postgres -c \
+  "select a.datname, s.version, s.client_dn from pg_stat_ssl s join pg_stat_activity a using (pid) where a.client_addr is not null"
+```
+
+**Lo que no va con mTLS, y por qué:** el navegador → gateway (un navegador no tiene
+certificado de cliente; en producción sería HTTPS con un certificado público), las probes
+del kubelet (`/heartbeat` en un puerto aparte que no expone datos) y las piezas internas
+de la observabilidad (Alloy → Loki, Grafana → sus fuentes).
+
+### Observabilidad en detalle
+
+**Logs.** Con `LOG_FORMATO=json`, cada servicio escribe JSON con `log/slog`: una línea por
+petición (`metodo`, `ruta`, `codigo`, `ms`, `cliente`, `trace_id`) y una por evento de Kafka
+procesado. Los `log.Printf` que ya tenía el código también salen en JSON. El gateway
+escribe su propio JSON. **Alloy** pide los logs de cada pod a la API de Kubernetes (lo
+mismo que `kubectl logs`), saca el nivel como etiqueta y el `trace_id` como metadato, y los
+manda a **Loki**. En Grafana → Explore → Loki:
+
+```
+{namespace="inscripciones", app="materias"}
+{namespace="inscripciones", level="WARN"}
+{namespace="inscripciones"} |= "<un trace_id>"
+```
+
+**Métricas** (`services/*/observabilidad/metricas.go`, formato de texto de Prometheus):
+
+| Métrica | Qué cuenta |
+|---|---|
+| `http_peticiones_total{metodo,ruta,codigo}` | peticiones atendidas |
+| `http_duracion_segundos` (histograma) | tiempo de respuesta; con `histogram_quantile` sale el percentil 95 |
+| `http_cliente_peticiones_total{destino,codigo}` | llamadas a otros servicios |
+| `kafka_eventos_publicados_total`, `kafka_eventos_procesados_total` | eventos por tópico |
+| `inscripciones_creadas_total{origen}`, `inscripciones_rechazadas_total`, `bajas_total` | negocio |
+| `sesiones_total{resultado}` | inicios de sesión buenos y fallidos |
+| `go_goroutines`, `go_memoria_heap_bytes` | el proceso |
+
+Prometheus encuentra los pods preguntándole a Kubernetes (`kubernetes_sd_configs`) y los
+lee por HTTPS con su propio certificado.
+
+**Trazas** (`services/*/observabilidad/trazas.go`). Cada petición HTTP es un span de
+servidor; cada llamada a otro servicio, uno de cliente; publicar y procesar un evento,
+spans de productor y consumidor. El id viaja en `traceparent`, también dentro de los
+headers de los mensajes de Kafka. Por eso **una baja con lista de espera es una sola
+traza** que cruza los cuatro servicios:
+
+```
+inscripciones: DELETE /inscripciones/
+  inscripciones: publicar inscripciones.canceladas
+    materias: procesar inscripciones.canceladas
+    notificaciones: procesar inscripciones.canceladas
+      materias: publicar lugares.liberados
+        inscripciones: procesar lugares.liberados
+          inscripciones: cadena de reglas
+            inscripciones: GET alumnos     ->  alumnos: GET /alumnos/
+            inscripciones: GET materias    ->  materias: GET /grupos/
+          inscripciones: POST materias     ->  materias: POST /grupos/  (apartar)
+          inscripciones: publicar inscripciones.creadas
+            notificaciones: procesar inscripciones.creadas
+```
+
+Los spans se mandan a Jaeger en formato Zipkin v2 por HTTPS con mTLS. La respuesta de
+cada petición trae `X-Trace-Id`, y la pestaña Sistema de coordinación lo muestra.
+
+**Grafana** abre directo en el tablero "Inscripciones": pods respondiendo, peticiones por
+segundo, percentil 95, respuestas por código, reparto entre pods, eventos de Kafka,
+inscripciones y bajas, sesiones, y los logs. Cada log con `trace_id` tiene un botón
+"Ver la traza en Jaeger"; desde una traza, "Logs for this span" regresa a Loki.
+
+### Qué comprueba `pruebas_k8s.sh`
+
+1. Los 4 Deployments con 3 de 3 pods listos.
+2. 12 peticiones repartidas entre varios pods; se borra un pod de materias, las peticiones
+   siguen contestando 200 y el ReplicaSet vuelve a 3.
+3. mTLS: sin certificado se corta; con el de `notificaciones`, materias lo rechaza; con el
+   del gateway, 200; HTTP plano no pasa; Kafka exige certificado; Postgres rechaza
+   conexiones sin TLS y muestra que todas las conexiones llevan el certificado de su
+   servicio.
+4. Inicio de sesión y permisos (401/403/200).
+5. La lista de espera avanzando sola por Kafka.
+6. Prometheus ve los 12 pods; Loki tiene los logs de la traza de la baja; Jaeger tiene
+   esa traza completa cruzando los 4 servicios (la imprime como árbol).
+
+### Si algo falla en Kubernetes
+
+| Síntoma | Qué hacer |
+|---|---|
+| `minikube start` falla por memoria | `MINIKUBE_MEMORIA=3584 ./k8s/desplegar.sh` y apaga docker compose |
+| Pods en `ImagePullBackOff` | Minikube no pudo descargar una imagen (DNS o internet). Revisa `minikube ssh -- ping -c1 registry-1.docker.io` y vuelve a correr `desplegar.sh` |
+| Los servicios reinician unas veces al principio | Normal: esperan a Postgres y a Kafka. Si siguen en `CrashLoopBackOff`: `kubectl logs deploy/materias` |
+| `ErrImageNeverPull` | La imagen no está dentro de Minikube: vuelve a correr `desplegar.sh` (construye con `minikube docker-env`) |
+| Un servicio no se conecta a Postgres o Kafka con error de certificado | Los certificados cambiaron y los pods viejos tienen los anteriores: `./k8s/desplegar.sh` reinicia todo; si no, `./k8s/desplegar.sh --limpio` |
+| Grafana sin datos | Espera 30 s (Prometheus lee cada 15 s) y revisa en Prometheus → Status → Targets que los 12 estén `UP` |
+| Empezar de cero | `./k8s/desplegar.sh --limpio` (o `minikube delete` para borrar también el cluster) |
 
 ---
 
@@ -153,7 +403,8 @@ Para reconstruir desde cero borrando los datos:
 
 **Si vienes de una versión anterior del proyecto**, usa `--limpio` la primera vez: las
 mejoras agregan tablas, una base nueva (`notificaciones_db`) y los datos de prueba, y los
-scripts de `db/init` solo corren con el volumen de Postgres vacío.
+scripts de `db/init` solo corren con el volumen de Postgres vacío. Lo mismo al pasar a la
+versión con inicio de sesión: la tabla de alumnos gana la columna de contraseñas.
 
 Una vez arriba:
 
@@ -170,29 +421,44 @@ Para apagar todo: `docker compose down`
 
 ### Cómo se usa
 
-En http://localhost:3000 se elige un alumno y la pantalla muestra todo lo suyo:
+http://localhost:3000 abre la pantalla de inicio de sesión:
 
-- **Horario** de la semana con sus materias, y el total de créditos.
-- **Catálogo**, con un buscador. Cada grupo dice si el alumno puede inscribirse y, si no,
-  por qué: *Inscrito*, *Empalma con TC1028*, *Requiere TC1028*, *Ya aprobada*, *Ya llevas
-  esta materia*. Si el grupo está lleno, el botón cambia a **Formarme** (lista de espera).
-- **Mis materias**, con un botón de baja que pide confirmación.
-- **Lista de espera**: en qué filas está formado y en qué lugar va, o por qué salió.
-- **Avisos**: los mensajes que le mandó el servicio de notificaciones. Si se libera un
-  lugar y el alumno era el primero de la fila, aquí aparece solo que ya quedó inscrito.
-- **Historial** (desplegable): todo lo que inscribió y dio de baja, con fechas.
-- **Coordinación** (desplegable): avisos de grupos que se llenaron.
-- **Bitácora de instancias**: qué contenedor contestó cada petición; ahí se ve el round
-  robin. Las consultas automáticas (cada 4 segundos) no se anotan, para no llenarla.
+| Quién | Usuario | Contraseña |
+|---|---|---|
+| Cualquier alumno sembrado | su matrícula (`A01234567`, `A01234568`, ...) | `alumno2026` |
+| Coordinación | `coordinacion` | `coordinacion2026` (o la `COORDINACION_PASSWORD` del `.env`) |
+
+También se puede abrir una cuenta nueva con **Crear cuenta**.
+
+**El alumno** solo ve lo suyo:
+
+- **Inscripción**: la oferta, con buscador. Cada grupo dice si puede inscribirse y, si no,
+  por qué: *Inscrito*, *Choca con TC1028*, *Requiere TC1028*, *Ya la aprobaste*, *Ya llevas
+  esta materia*. Si el grupo está lleno, el botón cambia a **Lista de espera**. A un lado,
+  **Mis materias** (con baja, que pide confirmación) y en qué **listas de espera** está y
+  en qué lugar va.
+- **Mi horario**: la semana con sus materias y el total de créditos.
+- **Avisos**: lo que le mandó el servicio de notificaciones. Si se libera un lugar y era el
+  primero de la fila, aquí aparece solo que ya quedó inscrito.
+- **Historial**: todo lo que inscribió y dio de baja, con fechas.
+
+**Coordinación** ve el sistema completo:
+
+- **Grupos**: la ocupación de todos los grupos y los avisos de grupos que se llenaron.
+- **Sistema**: qué instancia contestó cada consulta y el id de su traza. La pantalla se
+  actualiza sola cada 4 segundos, así que ahí se ve el reparto entre réplicas.
 
 Para probar las reglas con los alumnos originales:
 
 | Alumno | Qué demuestra |
 |---|---|
-| Ana (`A01234567`) | Inscribe TC1028-01 y luego mira TC2027-01: *Empalma con TC1028* (los dos son lunes en la mañana) |
-| Bruno (`A01234568`) | Ya aprobó TC1028, así que puede tomar TC2005 Sistemas Operativos; TC1028 sale como *Ya aprobada* |
+| Ana (`A01234567`) | Inscribe TC1028-01 y luego mira TC2027-01: *Choca con TC1028* (los dos son lunes en la mañana) |
+| Bruno (`A01234568`) | Ya aprobó TC1028, así que puede tomar TC2005 Sistemas Operativos; TC1028 sale como *Ya la aprobaste* |
 | Diego (`A01234570`) | Primer semestre: TC2005 sale como *Requiere TC1028* |
-| Cualquiera | TC2027-02 está lleno (2/2): **Formarme**, y en otra pestaña dar de baja a uno de sus inscritos |
+| Cualquiera | TC2027-02 está lleno (2/2): **Lista de espera**. Luego, en otra pestaña, entra como Paola (`A02000034`), que está inscrita ahí, y dala de baja: en la primera pestaña el alumno aparece inscrito solo |
+
+Cada pestaña del navegador guarda su propia sesión, así que se pueden tener dos alumnos
+abiertos a la vez.
 
 ### Notas por sistema
 
@@ -215,7 +481,7 @@ sistemas sin SELinux se ignora: el archivo sigue siendo portable.
 │   ├── generar_datos.py      Genera los datos de prueba (10-, 11- y 12-)
 │   └── init/                 Scripts SQL de inicialización, en orden
 │       ├── 01-crear-bases.sql
-│       ├── 02-alumnos.sql        tablas
+│       ├── 02-alumnos.sql        tablas (alumnos guarda el hash de la contraseña)
 │       ├── 03-materias.sql
 │       ├── 04-inscripciones.sql
 │       ├── 05-notificaciones.sql
@@ -255,6 +521,9 @@ servicio/
 ├── controllers/     Entradas: handlers HTTP y, en materias y notificaciones, handlers de eventos
 ├── connectors/      Salidas: HTTP a otros servicios y productor de Kafka
 ├── events/          Contrato de los eventos: tópicos, grupos y structs (igual en todos)
+├── auth/            Tokens, permisos y hash de contraseñas (igual en todos)
+├── mtls/            TLS mutuo: carga el certificado, exige el del cliente (igual en todos)
+├── observabilidad/  Logs JSON, métricas de Prometheus y trazas (igual en todos)
 ├── kafkax/          Envoltura de kafka-go: productor y consumidor (igual en todos)
 ├── consul.go        Registro, health check y borrado en Consul
 ├── main.go          Inyección de dependencias y ruteo
@@ -577,48 +846,146 @@ Para verlo con muchos alumnos a la vez: `./simulacro.sh` (sección [Pruebas](#pr
 
 ---
 
+## Inicio de sesión y permisos
+
+Un alumno solo puede ver y mover lo suyo; coordinación puede ver todo. Está hecho con la
+biblioteca estándar de Go (`crypto/hmac`, `crypto/sha256`): no se agregó ninguna
+dependencia.
+
+### Cómo funciona
+
+1. `POST /sesion` con `{"usuario":"A01234567","password":"alumno2026"}`. El servicio de
+   alumnos compara la contraseña contra su hash y responde un **token**.
+2. El frontend manda ese token en cada petición: `Authorization: Bearer <token>`.
+3. **Cada servicio comprueba el token por su cuenta**, sin preguntarle a alumnos. Así no
+   se agrega un salto de red por petición, y si alumnos se cae, las sesiones abiertas
+   siguen sirviendo en los demás servicios.
+
+El token son dos partes separadas por un punto:
+
+```
+base64({"sub":"A01234567","nombre":"Ana Lucía Márquez","rol":"alumno","exp":1761900000}) . base64(firma)
+```
+
+La firma es un HMAC-SHA256 de la primera parte, hecho con `AUTH_SECRET`, una clave que
+solo conocen los servicios (está en el `.env`; en Kubernetes, en el Secret `sesiones`).
+Cualquiera puede leer la primera parte, pero si le cambia la matrícula o el rol, la firma
+ya no coincide y el servicio responde `401`. Es la misma idea que un JWT. Dura 8 horas.
+
+**Las contraseñas no se guardan.** `alumnos_db` guarda un hash PBKDF2-HMAC-SHA256 con sal
+aleatoria y 60 000 iteraciones (`pbkdf2_sha256$60000$sal$hash`), para que probar
+contraseñas por fuerza bruta sea lento. Go trae PBKDF2 en la biblioteca estándar a partir
+de la 1.24; el proyecto usa la 1.22, así que el algoritmo (RFC 8018, unas 20 líneas) está
+en `auth.go`.
+
+Coordinación no es un alumno: su usuario y contraseña son `COORDINACION_USUARIO` y
+`COORDINACION_PASSWORD` del `.env`.
+
+### Quién puede qué
+
+| | Sin sesión | Alumno | Coordinación |
+|---|---|---|---|
+| Ver el catálogo (`/materias`, `/grupos`) | sí | sí | sí |
+| Crear cuenta (`POST /alumnos`) e iniciar sesión (`POST /sesion`) | sí | sí | sí |
+| Ver datos, inscripciones, historial, lista de espera y avisos de un alumno | no | solo los suyos | de cualquiera |
+| Inscribir, dar de baja, formarse, salir de la fila | no | solo a sí mismo | a cualquiera |
+| Lista de alumnos, fila de un grupo, avisos de coordinación | no | no | sí |
+| Apartar o liberar lugares a mano | no | no | sí |
+
+`401` = no hay sesión, o el token no es válido (alterado o vencido); el frontend regresa a
+la pantalla de entrada. `403` = hay sesión, pero no le toca: Ana pidiendo los datos de Bruno.
+
+### Entre servicios
+
+Cuando `inscripciones` consulta a `alumnos` o aparta un lugar en `materias`, no lo hace en
+nombre de ningún alumno: se identifica con su propio token, de rol `servicio`
+(`auth.TokenServicio`), firmado con la misma clave.
+
+Este token y el mTLS de Kubernetes son dos capas distintas: **mTLS dice qué servicio abrió
+la conexión** (su certificado); **el token dice a nombre de quién se pide** (Ana,
+coordinación o un servicio).
+
+### El código
+
+`services/*/auth/auth.go` es el mismo archivo en los cuatro servicios, igual que `kafkax`.
+Cada handler pide lo que necesita con una línea:
+
+```go
+// solo el dueño de la matrícula (o coordinación, o un servicio)
+if auth.ExigirAlumno(w, r, matricula) == nil {
+    return
+}
+// solo ciertos roles
+if auth.ExigirRol(w, r, auth.RolCoordinacion, auth.RolServicio) == nil {
+    return
+}
+```
+
+### Probarlo
+
+```bash
+G=http://localhost:8000          # en Kubernetes: http://$(minikube ip):30080
+TOKEN=$(curl -s -X POST $G/sesion -d '{"usuario":"A01234567","password":"alumno2026"}' \
+  | python3 -c 'import sys,json; print(json.load(sys.stdin)["token"])')
+
+curl -s -o /dev/null -w "%{http_code}\n" "$G/inscripciones?matricula=A01234567"                                   # 401
+curl -s -o /dev/null -w "%{http_code}\n" -H "Authorization: Bearer $TOKEN" "$G/inscripciones?matricula=A01234567" # 200
+curl -s -o /dev/null -w "%{http_code}\n" -H "Authorization: Bearer $TOKEN" "$G/inscripciones?matricula=A01234568" # 403
+```
+
+El escenario 12 de `pruebas.sh` y la sección 4 de `k8s/pruebas_k8s.sh` recorren los casos.
+
+---
+
 ## API
 
-Todas las rutas se consumen a través de nginx en el puerto 8000. El load balancer de Go
-sirve exactamente las mismas en el 8001.
+Todas las rutas se consumen a través del gateway: nginx en el puerto 8000 con docker
+compose, o `http://$(minikube ip):30080` en Kubernetes. El load balancer de Go sirve las
+mismas en el 8001 (solo en docker compose). Las que no son públicas piden
+`Authorization: Bearer <token>` (ver [Inicio de sesión y permisos](#inicio-de-sesión-y-permisos)).
 
 ### Alumnos
 
-| Método | Ruta | Descripción |
-|---|---|---|
-| GET | `/alumnos` | Lista de alumnos activos |
-| GET | `/alumnos/{matricula}` | Un alumno, con las materias que ya aprobó (`aprobadas`) |
-| POST | `/alumnos` | Registra un alumno. Publica `alumnos.registrados` |
+| Método | Ruta | Descripción | Quién |
+|---|---|---|---|
+| POST | `/sesion` | Inicia sesión. Cuerpo: `{"usuario":"...","password":"..."}`. Responde `token`, `rol`, `matricula` y `nombre` | Público |
+| GET | `/alumnos` | Lista de alumnos activos | Coordinación |
+| GET | `/alumnos/{matricula}` | Un alumno, con las materias que ya aprobó (`aprobadas`) | El alumno |
+| POST | `/alumnos` | Registra un alumno (crear cuenta). El cuerpo lleva `password`, de 6 caracteres o más. Publica `alumnos.registrados` | Público |
 
 ### Materias
 
-| Método | Ruta | Descripción |
-|---|---|---|
-| GET | `/materias` | Catálogo con grupos anidados, créditos y prerrequisitos (`requiere`) |
-| GET | `/materias/{clave}` | Una materia con sus grupos |
-| GET | `/grupos/{id}` | Un grupo |
-| POST | `/grupos/{id}/apartar` | Aparta un lugar. Si era el último, publica `grupos.llenos` |
-| POST | `/grupos/{id}/liberar` | Libera un lugar |
+| Método | Ruta | Descripción | Quién |
+|---|---|---|---|
+| GET | `/materias` | Catálogo con grupos anidados, créditos y prerrequisitos (`requiere`) | Público |
+| GET | `/materias/{clave}` | Una materia con sus grupos | Público |
+| GET | `/grupos/{id}` | Un grupo | Público |
+| POST | `/grupos/{id}/apartar` | Aparta un lugar. Si era el último, publica `grupos.llenos` | Coordinación |
+| POST | `/grupos/{id}/liberar` | Libera un lugar | Coordinación |
 
 ### Inscripciones
 
-| Método | Ruta | Descripción |
-|---|---|---|
-| GET | `/inscripciones?matricula=` | Inscripciones activas de un alumno |
-| GET | `/inscripciones?matricula=&historial=1` | Todas, también las dadas de baja (con `baja_en`) |
-| POST | `/inscripciones` | Inscribe. Cuerpo: `{"matricula":"...","grupo_id":N}`. Publica `inscripciones.creadas` |
-| DELETE | `/inscripciones/{matricula}/{grupo_id}` | Da de baja. Publica `inscripciones.canceladas`; el lugar lo devuelve `materias` al leer el evento |
-| POST | `/lista-espera` | Se forma en un grupo lleno. Cuerpo: `{"matricula":"...","grupo_id":N}`. Responde su posición |
-| GET | `/lista-espera?matricula=` | Dónde está formado un alumno (y en qué terminaron sus filas anteriores) |
-| GET | `/lista-espera?grupo_id=` | La fila actual de un grupo, en orden |
-| DELETE | `/lista-espera/{matricula}/{grupo_id}` | Se sale de la fila |
+| Método | Ruta | Descripción | Quién |
+|---|---|---|---|
+| GET | `/inscripciones?matricula=` | Inscripciones activas de un alumno | El alumno |
+| GET | `/inscripciones?matricula=&historial=1` | Todas, también las dadas de baja (con `baja_en`) | El alumno |
+| POST | `/inscripciones` | Inscribe. Cuerpo: `{"matricula":"...","grupo_id":N}`. Publica `inscripciones.creadas` | El alumno |
+| DELETE | `/inscripciones/{matricula}/{grupo_id}` | Da de baja. Publica `inscripciones.canceladas`; el lugar lo devuelve `materias` al leer el evento | El alumno |
+| POST | `/lista-espera` | Se forma en un grupo lleno. Cuerpo: `{"matricula":"...","grupo_id":N}`. Responde su posición | El alumno |
+| GET | `/lista-espera?matricula=` | Dónde está formado un alumno (y en qué terminaron sus filas anteriores) | El alumno |
+| GET | `/lista-espera?grupo_id=` | La fila actual de un grupo, en orden | Coordinación |
+| DELETE | `/lista-espera/{matricula}/{grupo_id}` | Se sale de la fila | El alumno |
 
 ### Notificaciones
 
-| Método | Ruta | Descripción |
-|---|---|---|
-| GET | `/notificaciones?matricula=` | Los avisos de un alumno, el más nuevo primero |
-| GET | `/notificaciones/coordinacion` | Avisos para coordinación (grupos que se llenaron) |
+| Método | Ruta | Descripción | Quién |
+|---|---|---|---|
+| GET | `/notificaciones?matricula=` | Los avisos de un alumno, el más nuevo primero | El alumno |
+| GET | `/notificaciones/coordinacion` | Avisos para coordinación (grupos que se llenaron) | Coordinación |
+
+"El alumno" quiere decir el dueño de esa matrícula. Coordinación (y los servicios, por
+dentro) pueden usar todas las rutas. Cada servicio expone además `GET /metrics` (formato
+de Prometheus; en Kubernetes solo con mTLS) y `GET /heartbeat`.
 
 ### Middleware (puerto 8600)
 
@@ -778,7 +1145,7 @@ puede seguir exactamente donde se quedó la que se apagó.
 ## Pruebas
 
 ```bash
-./pruebas.sh                 # gateways, balanceo, failover, validaciones
+./pruebas.sh                 # gateways, balanceo, failover, validaciones, permisos
 ./pruebas_kafka.sh           # mensajería asíncrona y lista de espera (ver sección de Kafka)
 ./simulacro.sh               # "día de inscripciones": concurrencia de verdad
 ./verificar_consistencia.sh  # ¿cuadran los datos entre las bases?
@@ -799,6 +1166,10 @@ para esto, y por defecto 40 alumnos nuevos:
 
 Con otro número de alumnos: `./simulacro.sh 80`.
 
+Los alumnos del simulacro se registran con la contraseña `alumno2026`, y el script hace sus
+peticiones con la sesión de coordinación (del `.env`), igual que `pruebas.sh` y
+`pruebas_kafka.sh`.
+
 ### Verificador de consistencia
 
 Cada servicio tiene su propia base y entre bases no hay transacciones: lo único que las
@@ -817,7 +1188,7 @@ mitad de una operación. Si algo no cuadra, dice exactamente qué grupo y por cu
 
 ### pruebas.sh
 
-`pruebas.sh` recorre once escenarios con pausas entre cada uno:
+`pruebas.sh` recorre doce escenarios con pausas entre cada uno:
 
 1. Estado del registro de service discovery
 2. Round robin por nginx sobre las 3 instancias de `alumnos`
@@ -830,6 +1201,7 @@ mitad de una operación. Si algo no cuadra, dice exactamente qué grupo y por cu
 9. **Tráfico entre servicios visible en los logs de nginx**
 10. 10 peticiones concurrentes al último lugar de un grupo lleno
 11. Registro dinámico, y su límite con upstreams estáticos
+12. **Inicio de sesión y permisos**: 401, 403 o 200 según quién pregunta
 
 Los escenarios 5 y 9 son los que ilustran el valor de haber añadido nginx.
 
@@ -841,7 +1213,8 @@ for i in $(seq 1 9); do
 done
 ```
 
-Debe rotar entre `alumnos-1`, `alumnos-2` y `alumnos-3`. Cambia el puerto a 8001 para ver
+Debe rotar entre `alumnos-1`, `alumnos-2` y `alumnos-3`. Sin sesión, `/alumnos` responde
+`401`, pero el header dice igual qué instancia contestó. Cambia el puerto a 8001 para ver
 el balanceador de Go haciendo lo mismo.
 
 ### Verificación del failover
@@ -884,7 +1257,9 @@ Casos preparados a propósito:
   IN2001 piden MA1001; TC4010 pide TC1010
 - Los alumnos originales no tienen inscripciones, para que las demos empiecen limpias, pero
   sí materias aprobadas (ver [Cómo se usa](#cómo-se-usa))
-- **SIM100-01**, vacío y en sábado, solo para `simulacro.sh`
+- **SIM100-01**, vacío y en sábado, solo para `simulacro.sh` y `k8s/pruebas_k8s.sh`
+- **Todos los alumnos sembrados entran con `alumno2026`**. En la base solo está el hash,
+  cada uno con su propia sal
 
 ---
 
@@ -918,6 +1293,17 @@ Casos preparados a propósito:
   registrar solas hasta reiniciarse. En producción se resuelve con un agente de Consul en
   cada nodo.
 - **El hueco del Saga** descrito en [Acción compensatoria](#acción-compensatoria).
+- **Una sesión no se puede cortar desde el servidor.** Cerrar sesión borra el token del
+  navegador, pero un token copiado sigue sirviendo hasta que vence (8 horas). Cambiar
+  `AUTH_SECRET` invalida todas de golpe.
+- **Sin HTTPS hacia el navegador.** Adentro del cluster todo va con mTLS, pero el navegador
+  le habla al gateway en HTTP. En producción el gateway atendería en HTTPS con un
+  certificado público.
+- **Sin límite de intentos.** Nadie bloquea muchos intentos de contraseña seguidos; PBKDF2
+  solo los hace lentos.
+- **Certificados a mano.** `k8s/certs.sh` los crea con validez de un año y nadie los
+  renueva. En producción lo haría cert-manager, o una malla de servicios (Istio, Linkerd)
+  que además los rota sola cada pocas horas.
 
 ---
 
@@ -942,7 +1328,11 @@ Casos preparados a propósito:
 | `describe --group` dice que el grupo se está rebalanceando | Una instancia entró o salió hace un momento. Espera unos segundos y vuelve a preguntar |
 | `column "baja_en" does not exist`, `relation "lista_espera" does not exist`, o `simulacro.sh` dice que no existe SIM100 | La base es de una versión anterior: `./setup.sh --limpio` (borra los datos y siembra los nuevos) |
 | `verificar_consistencia.sh` dice que un grupo no cuadra justo después de una prueba | Si dice que hay eventos pendientes, espera unos segundos y córrelo otra vez. Si sigue sin cuadrar, revisa `docker compose logs` buscando `ADVERTENCIA`: es un evento que no salió (ver Limitaciones) |
-| El frontend no muestra los avisos | Revisa que `notificaciones-1` y `-2` estén arriba y que `curl localhost:8000/notificaciones?matricula=A01234567` conteste |
+| El frontend no muestra los avisos | Revisa que `notificaciones-1` y `-2` estén arriba y que `docker compose logs notificaciones-1` no tenga errores |
+| Ningún alumno puede entrar con `alumno2026` | La base es de antes del inicio de sesión y no tiene contraseñas: `./setup.sh --limpio` (o `./k8s/desplegar.sh --limpio`) |
+| `curl localhost:8000/alumnos` responde `401` | Es lo esperado: esa ruta pide sesión de coordinación (ver [Inicio de sesión y permisos](#inicio-de-sesión-y-permisos)) |
+| El frontend regresa a la pantalla de entrada después de cada acción | El token no lo aceptan todas las instancias: alguna quedó con otro `AUTH_SECRET`. Recréalas con `docker compose up -d --force-recreate` |
+| Los scripts de prueba dicen "No se pudo iniciar sesion como coordinacion" | La `COORDINACION_PASSWORD` del `.env` no es la que tienen los contenedores. Después de cambiarla: `docker compose up -d --force-recreate` |
 
 ---
 
@@ -951,12 +1341,15 @@ Casos preparados a propósito:
 | Capa | Tecnología |
 |---|---|
 | Gateway | nginx (Alpine), configuración declarativa |
-| Backend | Go 1.22. Dependencias: `lib/pq` (PostgreSQL), `segmentio/kafka-go` (Kafka), `google/uuid` (ids de eventos) |
+| Backend | Go 1.22. Dependencias: `lib/pq` (PostgreSQL), `segmentio/kafka-go` (Kafka), `google/uuid` (ids de eventos). Inicio de sesión, mTLS, métricas y trazas usan solo la biblioteca estándar |
 | Service discovery | Consul (modo dev) |
 | Mensajería | Apache Kafka 3.8, modo KRaft, un broker |
 | Base de datos | PostgreSQL 16 (Alpine) |
-| Frontend | React 18 + Vite, un archivo de estilos propio, servido por Nginx |
+| Frontend | React 19 + Vite, un archivo de estilos propio, servido por Nginx |
 | Contenedores | Docker + Docker Compose v2 |
+| Orquestación (entrega final) | Kubernetes en Minikube (driver docker), `kubectl` |
+| Seguridad (entrega final) | mTLS con TLS 1.3: CA propia con `openssl`, `crypto/tls` en Go, `proxy_ssl_*` en nginx, SSL en Kafka y Postgres |
+| Observabilidad (entrega final) | Prometheus 3.15, Loki 3.7 + Grafana Alloy 1.21, Jaeger 2.20, Grafana 12.4 |
 
 Las imágenes de los servicios usan build multi-etapa con `CGO_ENABLED=0`, lo que produce
 binarios estáticos e imágenes finales de aproximadamente 15 MB. El contenedor de nginx son

@@ -1,0 +1,112 @@
+# Prometheus: el pilar de las METRICAS.
+#
+# Cada 15 s le pide GET /metrics a cada pod de los cuatro servicios y guarda
+# los numeros. Los pods los encuentra preguntandole a Kubernetes (por eso
+# tiene permiso de listar pods: ver 50-prometheus.yaml), asi que si un pod
+# se recrea con otra IP, en el siguiente ciclo ya lo tiene.
+#
+# Los servicios solo aceptan conexiones con mTLS, y Prometheus no es la
+# excepcion: presenta su propio certificado ("prometheus"), que ademas esta
+# en la lista MTLS_CLIENTES de cada servicio.
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: alumnos
+    scheme: https
+    metrics_path: /metrics
+    tls_config:
+      ca_file: /etc/tls/ca.crt
+      cert_file: /etc/tls/tls.crt
+      key_file: /etc/tls/tls.key
+      # Se conecta a la IP del pod, pero el certificado dice "alumnos".
+      server_name: alumnos
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names: [inscripciones]
+        selectors:
+          - role: pod
+            label: app=alumnos
+    relabel_configs:
+      # Solo el puerto https (no el de salud).
+      - source_labels: [__meta_kubernetes_pod_container_port_name]
+        regex: https
+        action: keep
+      # instance = el nombre del pod, para que Grafana diga "alumnos-7d9f...".
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: instance
+  - job_name: materias
+    scheme: https
+    metrics_path: /metrics
+    tls_config:
+      ca_file: /etc/tls/ca.crt
+      cert_file: /etc/tls/tls.crt
+      key_file: /etc/tls/tls.key
+      # Se conecta a la IP del pod, pero el certificado dice "materias".
+      server_name: materias
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names: [inscripciones]
+        selectors:
+          - role: pod
+            label: app=materias
+    relabel_configs:
+      # Solo el puerto https (no el de salud).
+      - source_labels: [__meta_kubernetes_pod_container_port_name]
+        regex: https
+        action: keep
+      # instance = el nombre del pod, para que Grafana diga "materias-7d9f...".
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: instance
+  - job_name: inscripciones
+    scheme: https
+    metrics_path: /metrics
+    tls_config:
+      ca_file: /etc/tls/ca.crt
+      cert_file: /etc/tls/tls.crt
+      key_file: /etc/tls/tls.key
+      # Se conecta a la IP del pod, pero el certificado dice "inscripciones".
+      server_name: inscripciones
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names: [inscripciones]
+        selectors:
+          - role: pod
+            label: app=inscripciones
+    relabel_configs:
+      # Solo el puerto https (no el de salud).
+      - source_labels: [__meta_kubernetes_pod_container_port_name]
+        regex: https
+        action: keep
+      # instance = el nombre del pod, para que Grafana diga "inscripciones-7d9f...".
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: instance
+  - job_name: notificaciones
+    scheme: https
+    metrics_path: /metrics
+    tls_config:
+      ca_file: /etc/tls/ca.crt
+      cert_file: /etc/tls/tls.crt
+      key_file: /etc/tls/tls.key
+      # Se conecta a la IP del pod, pero el certificado dice "notificaciones".
+      server_name: notificaciones
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names: [inscripciones]
+        selectors:
+          - role: pod
+            label: app=notificaciones
+    relabel_configs:
+      # Solo el puerto https (no el de salud).
+      - source_labels: [__meta_kubernetes_pod_container_port_name]
+        regex: https
+        action: keep
+      # instance = el nombre del pod, para que Grafana diga "notificaciones-7d9f...".
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: instance

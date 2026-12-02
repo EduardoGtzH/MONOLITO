@@ -11,6 +11,8 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+
+	"inscripciones.com/alumnos/mtls"
 )
 
 // servicioConsul is the logical name every instance of this container
@@ -110,35 +112,70 @@ func desregistrarDeConsul() {
 	log.Printf("desregistrado %s de consul", instanceID)
 }
 
+// enKubernetes: Kubernetes pone KUBERNETES_SERVICE_HOST en todos los pods.
+// Ahi no se usa Consul: el descubrimiento lo hacen los Services (con su
+// nombre DNS) y la salud la revisan las probes del Deployment.
+func enKubernetes() bool { return os.Getenv("KUBERNETES_SERVICE_HOST") != "" }
+
 // servirConRegistro ties the HTTP server's lifecycle to the Consul
 // registration: register, serve, and deregister cleanly on shutdown.
 //
-// docker stop sends SIGTERM. Catching it is what makes the removal
-// immediate; without this the instance would linger in the registry as
-// "critical" for up to a minute.
+// docker stop (y Kubernetes al borrar un pod) manda SIGTERM. Catching it is
+// what makes the removal immediate; without this the instance would linger
+// in the registry as "critical" for up to a minute.
+//
+// En Kubernetes el servidor va con TLS mutuo (paquete mtls) en PUERTO, y
+// /heartbeat ademas en PUERTO_SALUD sin TLS: el kubelet, que hace las probes,
+// no tiene certificado de cliente. Ese puerto no expone ningun dato.
 func servirConRegistro(mux *http.ServeMux) {
-	if err := registrarEnConsul(); err != nil {
+	k8s := enKubernetes()
+	if k8s {
+		log.Printf("en Kubernetes: los Services y el DNS reemplazan a Consul, y las probes revisan /heartbeat")
+	} else if err := registrarEnConsul(); err != nil {
 		// Not fatal: the service still answers requests, it is just
 		// invisible to discovery. Logged loudly because running
 		// undiscoverable is a confusing failure mode.
 		log.Printf("ADVERTENCIA: %v", err)
 	}
 
-	srv := &http.Server{Addr: ":8080", Handler: mux}
+	puerto := os.Getenv("PUERTO")
+	if puerto == "" {
+		puerto = "8080"
+	}
+	// ESCUCHAR_EN: la IP donde escuchar; vacio = todas (lo normal).
+	ip := os.Getenv("ESCUCHAR_EN")
+	srv := &http.Server{Addr: ip + ":" + puerto, Handler: mux}
+
+	var salud *http.Server
+	if p := os.Getenv("PUERTO_SALUD"); p != "" {
+		m := http.NewServeMux()
+		m.HandleFunc("/heartbeat", heartbeatHandler)
+		salud = &http.Server{Addr: ip + ":" + p, Handler: m}
+		go func() {
+			if err := salud.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				log.Fatal(err)
+			}
+		}()
+	}
 
 	senales := make(chan os.Signal, 1)
 	signal.Notify(senales, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
 		<-senales
 		log.Printf("apagando %s", instanceID)
-		desregistrarDeConsul()
+		if !k8s {
+			desregistrarDeConsul()
+		}
 		ctx, cancelar := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancelar()
+		if salud != nil {
+			salud.Shutdown(ctx)
+		}
 		srv.Shutdown(ctx)
 	}()
 
-	log.Printf("servicio %s escuchando en :8080", instanceID)
-	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	log.Printf("servicio %s escuchando en :%s (mTLS: %v)", instanceID, puerto, mtls.Activo())
+	if err := mtls.Servir(srv); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
 	}
 }

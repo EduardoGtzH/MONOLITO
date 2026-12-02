@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"inscripciones.com/inscripciones/auth"
 	"inscripciones.com/inscripciones/models"
 )
 
@@ -22,8 +23,16 @@ func (c *InscripcionController) ListaEsperaHandler(w http.ResponseWriter, r *htt
 		var err error
 		switch {
 		case q.Get("matricula") != "":
+			if auth.ExigirAlumno(w, r, q.Get("matricula")) == nil {
+				return
+			}
 			lista, err = c.Proceso.Fila.DeAlumno(q.Get("matricula"))
 		case q.Get("grupo_id") != "":
+			// La fila completa de un grupo trae matriculas de otros: solo
+			// coordinacion (y los servicios).
+			if auth.ExigirRol(w, r, auth.RolCoordinacion, auth.RolServicio) == nil {
+				return
+			}
 			id, errID := strconv.Atoi(q.Get("grupo_id"))
 			if errID != nil {
 				http.Error(w, "grupo_id invalido", http.StatusBadRequest)
@@ -50,7 +59,10 @@ func (c *InscripcionController) ListaEsperaHandler(w http.ResponseWriter, r *htt
 			http.Error(w, "matricula y grupo_id son obligatorios", http.StatusBadRequest)
 			return
 		}
-		lugar, err := c.Proceso.Formar(p.Matricula, p.GrupoID)
+		if auth.ExigirAlumno(w, r, p.Matricula) == nil {
+			return
+		}
+		lugar, err := c.Proceso.Formar(r.Context(), p.Matricula, p.GrupoID)
 		if err != nil {
 			responderError(w, err)
 			return
@@ -76,6 +88,9 @@ func (c *InscripcionController) SalirDeFilaHandler(w http.ResponseWriter, r *htt
 	grupoID, err := strconv.Atoi(partes[1])
 	if err != nil {
 		http.Error(w, "id de grupo invalido", http.StatusBadRequest)
+		return
+	}
+	if auth.ExigirAlumno(w, r, partes[0]) == nil {
 		return
 	}
 	if err := c.Proceso.Fila.Salir(partes[0], grupoID); err != nil {

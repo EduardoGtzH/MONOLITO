@@ -1,6 +1,7 @@
 package connectors
 
 import (
+	"context"
 	"strconv"
 	"time"
 
@@ -25,7 +26,7 @@ func NewEventosConnector(brokers []string) *EventosConnector {
 }
 
 // GrupoLleno publica en grupos.llenos. La clave es el id del grupo.
-func (c *EventosConnector) GrupoLleno(grupoID int, clave, numero string, cupoMaximo int) error {
+func (c *EventosConnector) GrupoLleno(ctx context.Context, grupoID int, clave, numero string, cupoMaximo int) error {
 	evento := events.GrupoLleno{
 		EventoID:     uuid.NewString(),
 		GrupoID:      grupoID,
@@ -34,21 +35,21 @@ func (c *EventosConnector) GrupoLleno(grupoID int, clave, numero string, cupoMax
 		CupoMaximo:   cupoMaximo,
 		Fecha:        time.Now().UTC(),
 	}
-	return kafkax.Publish(c.llenos, strconv.Itoa(grupoID), evento)
+	return kafkax.Publish(ctx, c.llenos, strconv.Itoa(grupoID), evento)
 }
 
 // LugarLiberado publica en lugares.liberados, DESPUES de devolver el lugar.
 // La clave es el id del grupo: todas las liberaciones de un grupo caen en la
 // misma particion, asi que las atiende una sola instancia de inscripciones,
 // una por una, y nunca dos promueven a la vez la fila del mismo grupo.
-func (c *EventosConnector) LugarLiberado(grupoID int, clave string) error {
+func (c *EventosConnector) LugarLiberado(ctx context.Context, grupoID int, clave string) error {
 	evento := events.LugarLiberado{
 		EventoID:     uuid.NewString(),
 		GrupoID:      grupoID,
 		MateriaClave: clave,
 		Fecha:        time.Now().UTC(),
 	}
-	return kafkax.Publish(c.liberados, strconv.Itoa(grupoID), evento)
+	return kafkax.Publish(ctx, c.liberados, strconv.Itoa(grupoID), evento)
 }
 
 // Close manda lo que quede pendiente. Se llama al apagar el servicio.

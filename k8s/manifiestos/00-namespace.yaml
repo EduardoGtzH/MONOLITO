@@ -1,0 +1,6 @@
+# Todo el proyecto vive en su propio namespace: se borra entero con
+#   kubectl delete namespace inscripciones
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: inscripciones

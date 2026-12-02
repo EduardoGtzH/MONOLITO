@@ -5,6 +5,10 @@
 // Esta basado en kafkax.go de kafka_example de la clase. La diferencia es
 // que aqui los topicos no los crea el codigo: los crea el contenedor
 // kafka-init al arrancar (ver kafka/crear-topicos.sh).
+//
+// En Kubernetes la conexion con Kafka va con TLS mutuo (paquete mtls), y cada
+// evento lleva en sus headers el traceparent: asi la traza sigue de un
+// servicio a otro aunque el camino pase por Kafka.
 package kafkax
 
 import (
@@ -12,14 +16,19 @@ import (
 	"encoding/json"
 	"log"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/segmentio/kafka-go"
+
+	"inscripciones.com/notificaciones/mtls"
+	"inscripciones.com/notificaciones/observabilidad"
 )
 
 // Brokers lee KAFKA_BROKER del entorno. Puede ser una direccion o varias
-// separadas por comas; en este proyecto solo hay un broker: kafka:9092.
+// separadas por comas; en este proyecto solo hay un broker: kafka:9092 con
+// docker compose, kafka:9093 (con TLS) en Kubernetes.
 func Brokers() []string {
 	v := os.Getenv("KAFKA_BROKER")
 	if v == "" {
@@ -30,11 +39,22 @@ func Brokers() []string {
 
 // ------------------------------------------------------------ productor
 
+// transporte es como sale el productor hacia Kafka: con el certificado del
+// servicio si mTLS esta activo. kafka-go pone solo el ServerName ("kafka").
+func transporte() *kafka.Transport {
+	t := &kafka.Transport{ClientID: os.Getenv("INSTANCE_ID"), DialTimeout: 10 * time.Second}
+	if mtls.Activo() {
+		t.TLS = mtls.ConfigCliente("")
+	}
+	return t
+}
+
 // NewWriter crea un productor para UN topico.
 func NewWriter(brokers []string, topic string) *kafka.Writer {
 	return &kafka.Writer{
-		Addr:  kafka.TCP(brokers...),
-		Topic: topic,
+		Transport: transporte(),
+		Addr:      kafka.TCP(brokers...),
+		Topic:     topic,
 		// particion = hash(clave). Todos los eventos con la misma clave caen
 		// en la misma particion, y dentro de una particion Kafka respeta el
 		// orden. Con la matricula como clave, los eventos de un alumno se
@@ -50,20 +70,49 @@ func NewWriter(brokers []string, topic string) *kafka.Writer {
 // Espera como maximo 5 segundos: si Kafka no responde, quien llamo recibe el
 // error en lugar de quedarse colgado.
 //
+// ctx trae la traza de quien publica: el evento sale con un span "publicar
+// <topico>" y su traceparent viaja en los headers del mensaje.
+//
 // El error quiere decir "Kafka no confirmo", no "seguro no salio": el writer
 // sigue reintentando unos segundos por su cuenta. Si Kafka regresa pronto, el
 // evento llega tarde; si tarda mas, se pierde.
-func Publish(w *kafka.Writer, clave string, evento interface{}) error {
+func Publish(ctx context.Context, w *kafka.Writer, clave string, evento interface{}) error {
 	valor, err := json.Marshal(evento)
 	if err != nil {
 		return err
 	}
-	ctx, cancelar := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, span := observabilidad.IniciarSpan(ctx, "publicar "+w.Topic, observabilidad.Productor)
+	span.Remoto("kafka")
+	span.Etiqueta("messaging.destination", w.Topic)
+	span.Etiqueta("messaging.key", clave)
+
+	// WithoutCancel: si la peticion HTTP termina, el evento igual se manda.
+	envio, cancelar := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancelar()
-	return w.WriteMessages(ctx, kafka.Message{
-		Key:   []byte(clave),
-		Value: valor,
+	err = w.WriteMessages(envio, kafka.Message{
+		Key:     []byte(clave),
+		Value:   valor,
+		Headers: []kafka.Header{{Key: "traceparent", Value: []byte(span.Traceparent())}},
 	})
+
+	resultado := "ok"
+	if err != nil {
+		resultado = "error"
+		span.Error(err)
+	}
+	span.Terminar()
+	observabilidad.EventosPublicados.Inc(w.Topic, resultado)
+	return err
+}
+
+// cabecera lee un header del mensaje ("" si no viene).
+func cabecera(msg kafka.Message, clave string) string {
+	for _, h := range msg.Headers {
+		if h.Key == clave {
+			return string(h.Value)
+		}
+	}
+	return ""
 }
 
 // ------------------------------------------------------------ consumidor
@@ -97,13 +146,7 @@ func Consume(ctx context.Context, brokers []string, topic, groupID string, handl
 		// instancia no puede soltar ni recibir particiones: al apagar una
 		// instancia, la otra tardaba hasta 15 s en tomar su lugar.
 		MaxWait: time.Second,
-		// El nombre de la instancia viaja como client id. Asi
-		// kafka-consumer-groups.sh muestra que contenedor tiene cada particion.
-		Dialer: &kafka.Dialer{
-			ClientID:  os.Getenv("INSTANCE_ID"),
-			Timeout:   10 * time.Second,
-			DualStack: true,
-		},
+		Dialer:  dialer(),
 	})
 	// Close avisa al grupo que esta instancia se va, y sus particiones pasan
 	// a las demas al momento en lugar de esperar 30 segundos.
@@ -121,7 +164,16 @@ func Consume(ctx context.Context, brokers []string, topic, groupID string, handl
 			continue
 		}
 
-		if err := processWithRetry(ctx, handle, msg, 3); err != nil {
+		// La traza sigue desde quien publico el evento (header traceparent).
+		ctxMsg, span := observabilidad.ContinuarSpan(ctx, cabecera(msg, "traceparent"),
+			"procesar "+topic, observabilidad.Consumidor)
+		span.Etiqueta("messaging.destination", topic)
+		span.Etiqueta("messaging.consumer_group", groupID)
+		span.Etiqueta("messaging.partition", strconv.Itoa(msg.Partition))
+		span.Etiqueta("messaging.offset", strconv.FormatInt(msg.Offset, 10))
+
+		resultado := "ok"
+		if err := processWithRetry(ctxMsg, handle, msg, 3); err != nil {
 			if ctx.Err() != nil {
 				// Nos estamos apagando a la mitad: sin commit, el evento se
 				// le entrega a otra instancia o a esta misma cuando regrese.
@@ -131,7 +183,13 @@ func Consume(ctx context.Context, brokers []string, topic, groupID string, handl
 			// (dead letter queue) para revisarlo a mano.
 			log.Printf("[kafka] se descarta %s particion=%d offset=%d: %v",
 				topic, msg.Partition, msg.Offset, err)
+			resultado = "descartado"
+			span.Error(err)
 		}
+		span.Terminar()
+		observabilidad.EventosProcesados.Inc(topic, resultado)
+		observabilidad.Detalle(ctxMsg, "evento procesado", "topico", topic,
+			"particion", msg.Partition, "offset", msg.Offset, "resultado", resultado)
 
 		if err := r.CommitMessages(ctx, msg); err != nil && ctx.Err() == nil {
 			// Si el commit falla, el evento puede llegar otra vez. Como los
@@ -139,6 +197,21 @@ func Consume(ctx context.Context, brokers []string, topic, groupID string, handl
 			log.Printf("[kafka] no se confirmo el offset %d de %s: %v", msg.Offset, topic, err)
 		}
 	}
+}
+
+// dialer es como entra el consumidor a Kafka: con su certificado si mTLS esta
+// activo. El nombre de la instancia viaja como client id, asi
+// kafka-consumer-groups.sh muestra que pod tiene cada particion.
+func dialer() *kafka.Dialer {
+	d := &kafka.Dialer{
+		ClientID:  os.Getenv("INSTANCE_ID"),
+		Timeout:   10 * time.Second,
+		DualStack: true,
+	}
+	if mtls.Activo() {
+		d.TLS = mtls.ConfigCliente("")
+	}
+	return d
 }
 
 // processWithRetry intenta el handler varias veces, esperando un poco mas

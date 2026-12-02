@@ -1,0 +1,102 @@
+# Prometheus: el pilar de las METRICAS (config en k8s/config/prometheus.yml).
+# Necesita permiso para listar los pods del namespace: asi encuentra a los
+# 12 pods de los servicios aunque se recreen con otra IP.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus
+  namespace: inscripciones
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: ver-pods
+  namespace: inscripciones
+rules:
+  - apiGroups: [""]
+    resources: [pods, pods/log]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: prometheus-ver-pods
+  namespace: inscripciones
+subjects:
+  - kind: ServiceAccount
+    name: prometheus
+    namespace: inscripciones
+roleRef:
+  kind: Role
+  name: ver-pods
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+  namespace: inscripciones
+  labels:
+    app: prometheus
+    parte: observabilidad
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: prometheus
+  template:
+    metadata:
+      labels:
+        app: prometheus
+        parte: observabilidad
+    spec:
+      enableServiceLinks: false
+      serviceAccountName: prometheus
+      containers:
+        - name: prometheus
+          image: prom/prometheus:v3.15.1
+          args:
+            - --config.file=/etc/prometheus/prometheus.yml
+            - --storage.tsdb.path=/prometheus
+            - --storage.tsdb.retention.time=12h
+          ports:
+            - name: http
+              containerPort: 9090
+          readinessProbe:
+            httpGet: {path: /-/ready, port: http}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 400Mi}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/prometheus
+            - name: datos
+              mountPath: /prometheus
+            - name: tls
+              mountPath: /etc/tls
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: prometheus
+        - name: datos
+          emptyDir: {}
+        - name: tls
+          secret:
+            secretName: tls-prometheus
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+  namespace: inscripciones
+spec:
+  type: NodePort
+  selector:
+    app: prometheus
+  ports:
+    - name: http
+      port: 9090
+      targetPort: http
+      nodePort: 30090

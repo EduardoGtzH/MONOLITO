@@ -12,6 +12,8 @@ import (
 	"inscripciones.com/alumnos/controllers"
 	"inscripciones.com/alumnos/kafkax"
 	"inscripciones.com/alumnos/models"
+	"inscripciones.com/alumnos/mtls"
+	"inscripciones.com/alumnos/observabilidad"
 
 	_ "github.com/lib/pq"
 )
@@ -60,10 +62,12 @@ func main() {
 	if v := os.Getenv("INSTANCE_ID"); v != "" {
 		instanceID = v
 	}
+	// Logs en JSON, metricas y trazas (ver el paquete observabilidad).
+	observabilidad.Iniciar("alumnos", instanceID, mtls.Transporte())
 
-	connStr := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=disable",
+	connStr := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s %s",
 		os.Getenv("DB_HOST"), os.Getenv("DB_PORT"), os.Getenv("DB_USER"),
-		os.Getenv("DB_PASSWORD"), os.Getenv("DB_NAME"))
+		os.Getenv("DB_PASSWORD"), os.Getenv("DB_NAME"), mtls.ParametrosPostgres())
 
 	db := conectarDB(connStr)
 	defer db.Close()
@@ -81,9 +85,11 @@ func main() {
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/alumnos", withInstanceHeader(alumnoController.AlumnosHandler))
-	mux.HandleFunc("/alumnos/", withInstanceHeader(alumnoController.AlumnoHandler))
+	mux.HandleFunc("/alumnos", observabilidad.Envolver("/alumnos", alumnoController.AlumnosHandler))
+	mux.HandleFunc("/alumnos/", observabilidad.Envolver("/alumnos/", alumnoController.AlumnoHandler))
+	mux.HandleFunc("/sesion", observabilidad.Envolver("/sesion", alumnoController.SesionHandler))
 	mux.HandleFunc("/heartbeat", withInstanceHeader(heartbeatHandler))
+	mux.HandleFunc("/metrics", observabilidad.MetricasHandler)
 
 	// El registro en Consul, el apagado limpio y el servidor viven en
 	// consul.go para que todo lo relacionado con discovery este junto.

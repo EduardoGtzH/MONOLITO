@@ -19,11 +19,11 @@ type EventosController struct {
 
 // LugarLiberado: materias ya devolvio un lugar del grupo. Le toca al primero
 // de la lista de espera. Si regresa error, kafkax lo reintenta.
-func (c *EventosController) LugarLiberado(_ context.Context, msg kafka.Message) error {
+func (c *EventosController) LugarLiberado(ctx context.Context, msg kafka.Message) error {
 	var e events.LugarLiberado
 	if err := json.Unmarshal(msg.Value, &e); err != nil {
 		log.Printf("[fila] mensaje ilegible en offset %d, se ignora: %v", msg.Offset, err)
 		return nil
 	}
-	return c.Proceso.AtenderFila(e.GrupoID)
+	return c.Proceso.AtenderFila(ctx, e.GrupoID)
 }

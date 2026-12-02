@@ -7,6 +7,8 @@ x-env-comun: &env-comun
   DB_PASSWORD: ${POSTGRES_PASSWORD}
   CONSUL_HTTP_ADDR: http://consul:8500
   KAFKA_BROKER: kafka:9092
+  # Clave con la que se firman los tokens de sesion: la misma en todos.
+  AUTH_SECRET: ${AUTH_SECRET:-cambia-esta-clave-en-el-env}
 
 # Reglas de la cadena de validaciones de inscripciones. Cambiarlas y
 # recrear (docker compose up -d inscripciones-1 inscripciones-2 inscripciones-3)
@@ -79,6 +81,8 @@ services:
       <<: *env-comun
       INSTANCE_ID: alumnos-1
       DB_NAME: alumnos_db
+      COORDINACION_USUARIO: ${COORDINACION_USUARIO:-coordinacion}
+      COORDINACION_PASSWORD: ${COORDINACION_PASSWORD:-coordinacion2026}
     ports:
       - "8081:8080"
 
@@ -91,6 +95,8 @@ services:
       <<: *env-comun
       INSTANCE_ID: alumnos-2
       DB_NAME: alumnos_db
+      COORDINACION_USUARIO: ${COORDINACION_USUARIO:-coordinacion}
+      COORDINACION_PASSWORD: ${COORDINACION_PASSWORD:-coordinacion2026}
     ports:
       - "8082:8080"
 
@@ -103,6 +109,8 @@ services:
       <<: *env-comun
       INSTANCE_ID: alumnos-3
       DB_NAME: alumnos_db
+      COORDINACION_USUARIO: ${COORDINACION_USUARIO:-coordinacion}
+      COORDINACION_PASSWORD: ${COORDINACION_PASSWORD:-coordinacion2026}
     ports:
       - "8083:8080"
 

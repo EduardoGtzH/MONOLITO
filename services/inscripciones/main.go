@@ -16,6 +16,8 @@ import (
 	"inscripciones.com/inscripciones/events"
 	"inscripciones.com/inscripciones/kafkax"
 	"inscripciones.com/inscripciones/models"
+	"inscripciones.com/inscripciones/mtls"
+	"inscripciones.com/inscripciones/observabilidad"
 
 	_ "github.com/lib/pq"
 )
@@ -87,10 +89,12 @@ func main() {
 	if v := os.Getenv("INSTANCE_ID"); v != "" {
 		instanceID = v
 	}
+	// Logs en JSON, metricas y trazas (ver el paquete observabilidad).
+	observabilidad.Iniciar("inscripciones", instanceID, mtls.Transporte())
 
-	connStr := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s sslmode=disable",
+	connStr := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s %s",
 		os.Getenv("DB_HOST"), os.Getenv("DB_PORT"), os.Getenv("DB_USER"),
-		os.Getenv("DB_PASSWORD"), os.Getenv("DB_NAME"))
+		os.Getenv("DB_PASSWORD"), os.Getenv("DB_NAME"), mtls.ParametrosPostgres())
 
 	db := conectarDB(connStr)
 	defer db.Close()
@@ -140,11 +144,12 @@ func main() {
 	}()
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/inscripciones", withInstanceHeader(controller.InscripcionesHandler))
-	mux.HandleFunc("/inscripciones/", withInstanceHeader(controller.BajaHandler))
-	mux.HandleFunc("/lista-espera", withInstanceHeader(controller.ListaEsperaHandler))
-	mux.HandleFunc("/lista-espera/", withInstanceHeader(controller.SalirDeFilaHandler))
+	mux.HandleFunc("/inscripciones", observabilidad.Envolver("/inscripciones", controller.InscripcionesHandler))
+	mux.HandleFunc("/inscripciones/", observabilidad.Envolver("/inscripciones/", controller.BajaHandler))
+	mux.HandleFunc("/lista-espera", observabilidad.Envolver("/lista-espera", controller.ListaEsperaHandler))
+	mux.HandleFunc("/lista-espera/", observabilidad.Envolver("/lista-espera/", controller.SalirDeFilaHandler))
 	mux.HandleFunc("/heartbeat", withInstanceHeader(heartbeatHandler))
+	mux.HandleFunc("/metrics", observabilidad.MetricasHandler)
 
 	// El registro en Consul, el apagado limpio y el servidor viven en
 	// consul.go para que todo lo relacionado con discovery este junto.

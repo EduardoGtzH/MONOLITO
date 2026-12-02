@@ -1,0 +1,96 @@
+# Servicio de materias: catalogo, grupos y cupos.
+#
+# Deployment con 3 replicas: Kubernetes crea un ReplicaSet que mantiene 3
+# pods vivos; si uno se cae o se borra, crea otro. El Service "materias" les da
+# un solo nombre (https://materias:8443) y reparte las conexiones entre los 3.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: materias
+  namespace: inscripciones
+  labels:
+    app: materias
+    parte: backend
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: materias
+  template:
+    metadata:
+      labels:
+        app: materias
+        parte: backend
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: materias
+          image: inscripciones/materias:k8s
+          imagePullPolicy: Never      # la imagen se construye dentro de Minikube
+          ports:
+            - name: https             # API y /metrics, solo con mTLS
+              containerPort: 8443
+            - name: salud             # /heartbeat sin TLS, para las probes
+              containerPort: 8081
+          env:
+            # El nombre del pod: sale en X-Instance-Id y en los logs.
+            - name: INSTANCE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - {name: PUERTO, value: "8443"}
+            - {name: PUERTO_SALUD, value: "8081"}
+            # mTLS: certificado en /etc/tls (Secret tls-materias) y quien puede llamar.
+            - {name: MTLS, value: "1"}
+            - {name: MTLS_CLIENTES, value: "gateway,inscripciones,prometheus"}
+            # Observabilidad
+            - {name: LOG_FORMATO, value: json}
+            - {name: ZIPKIN_URL, value: "https://jaeger:9411/api/v2/spans"}
+            # Datos
+            - {name: KAFKA_BROKER, value: "kafka:9093"}
+            - {name: DB_HOST, value: postgres}
+            - {name: DB_PORT, value: "5432"}
+            - {name: DB_NAME, value: materias_db}
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef: {name: postgres-credenciales, key: usuario}
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: postgres-credenciales, key: password}
+            - name: AUTH_SECRET
+              valueFrom:
+                secretKeyRef: {name: sesiones, key: auth-secret}
+          readinessProbe:
+            httpGet: {path: /heartbeat, port: salud}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /heartbeat, port: salud}
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          resources:
+            requests: {cpu: 20m, memory: 16Mi}
+            limits: {memory: 96Mi}
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/tls
+              readOnly: true
+      volumes:
+        - name: tls
+          secret:
+            secretName: tls-materias
+            defaultMode: 0400     # la llave solo la lee el dueño
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: materias
+  namespace: inscripciones
+  labels:
+    app: materias
+spec:
+  selector:
+    app: materias
+  ports:
+    - name: https
+      port: 8443
+      targetPort: https

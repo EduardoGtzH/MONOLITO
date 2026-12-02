@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"inscripciones.com/materias/auth"
 	"inscripciones.com/materias/connectors"
 	"inscripciones.com/materias/models"
 )
@@ -107,6 +108,11 @@ func (c *MateriaController) GrupoHandler(w http.ResponseWriter, r *http.Request)
 		responderJSON(w, http.StatusOK, grupo)
 
 	case accion == "apartar" && r.Method == http.MethodPost:
+		// Apartar y liberar a mano no es para alumnos: lo hace inscripciones
+		// (rol servicio) despues de validar, o coordinacion.
+		if auth.ExigirRol(w, r, auth.RolServicio, auth.RolCoordinacion) == nil {
+			return
+		}
 		grupo, err := c.MateriaModel.ApartarLugar(id)
 		if err != nil {
 			responderError(w, err)
@@ -114,7 +120,7 @@ func (c *MateriaController) GrupoHandler(w http.ResponseWriter, r *http.Request)
 		}
 		// Esta peticion ocupo el ultimo lugar: se avisa por Kafka.
 		if grupo.CupoOcupado >= grupo.CupoMaximo {
-			err := c.Eventos.GrupoLleno(grupo.ID, grupo.MateriaClave,
+			err := c.Eventos.GrupoLleno(r.Context(), grupo.ID, grupo.MateriaClave,
 				grupo.Numero, grupo.CupoMaximo)
 			if err != nil {
 				log.Printf("ADVERTENCIA: grupo %d lleno, pero Kafka no confirmo el evento: %v",
@@ -124,6 +130,9 @@ func (c *MateriaController) GrupoHandler(w http.ResponseWriter, r *http.Request)
 		responderJSON(w, http.StatusOK, grupo)
 
 	case accion == "liberar" && r.Method == http.MethodPost:
+		if auth.ExigirRol(w, r, auth.RolServicio, auth.RolCoordinacion) == nil {
+			return
+		}
 		grupo, err := c.MateriaModel.LiberarLugar(id)
 		if err != nil {
 			responderError(w, err)

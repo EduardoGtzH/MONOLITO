@@ -1,0 +1,40 @@
+# Grafana junta los tres pilares. Cada fuente de datos tiene un uid fijo
+# para que el tablero (grafana-tablero.json) la encuentre.
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+
+  - name: Loki
+    uid: loki
+    type: loki
+    access: proxy
+    url: http://loki:3100
+    jsonData:
+      # En cada linea de log con trace_id aparece un boton que abre la traza
+      # en Jaeger. ($$ es un $ escapado: Grafana sustituye variables con $.)
+      derivedFields:
+        - name: trace_id
+          matcherRegex: '"trace_id":"([0-9a-f]{32})"'
+          datasourceUid: jaeger
+          url: '$${__value.raw}'
+          urlDisplayLabel: Ver la traza en Jaeger
+
+  - name: Jaeger
+    uid: jaeger
+    type: jaeger
+    access: proxy
+    url: http://jaeger:16686
+    jsonData:
+      # Y al reves: desde un span, ver los logs que tienen su trace_id.
+      tracesToLogsV2:
+        datasourceUid: loki
+        spanStartTimeShift: '-2m'
+        spanEndTimeShift: '2m'
+        customQuery: true
+        query: '{namespace="inscripciones"} |= "$${__trace.traceId}"'

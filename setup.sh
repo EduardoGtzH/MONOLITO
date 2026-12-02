@@ -152,6 +152,11 @@ if [[ ! -f .env ]]; then
     ok "Archivo .env creado desde .env.example"
 else
     ok "Archivo .env ya existe"
+    # Un .env de antes del inicio de sesion no trae esas variables.
+    if ! grep -q '^AUTH_SECRET=' .env; then
+        { echo ""; sed -n '/^# Inicio de sesion/,$p' .env.example; } >> .env
+        ok "Variables de inicio de sesion agregadas al .env"
+    fi
 fi
 
 # ---------------------------------------------------------------- 4. Puertos
@@ -194,10 +199,12 @@ ok "Contenedores arrancados"
 # ---------------------------------------------------------------- 6. Esperar
 paso "Esperando a que el sistema esté sano"
 
+# esperar URL NOMBRE [CODIGO] — por defecto espera un 2xx. /alumnos pide
+# sesion, asi que ahi la respuesta sana es 401.
 esperar() {
-    local url=$1 nombre=$2 intentos=${3:-30}
+    local url=$1 nombre=$2 codigo=${3:-2} intentos=30
     for i in $(seq 1 "$intentos"); do
-        if curl -sf --max-time 2 "$url" > /dev/null 2>&1; then
+        if curl -s -o /dev/null -w "%{http_code}" --max-time 2 "$url" 2>/dev/null | grep -q "^$codigo"; then
             ok "$nombre responde"
             return 0
         fi
@@ -210,7 +217,7 @@ esperar "http://localhost:8500/v1/status/leader" "Consul"
 esperar "http://localhost:8600/heartbeat" "Middleware"
 esperar "http://localhost:8000/heartbeat" "nginx gateway"
 esperar "http://localhost:8001/heartbeat" "Load balancer de Go"
-esperar "http://localhost:8000/alumnos"   "Servicio de alumnos"
+esperar "http://localhost:8000/alumnos"   "Servicio de alumnos" 401
 esperar "http://localhost:8000/materias"  "Servicio de materias"
 esperar "http://localhost:3000"           "Frontend"
 
@@ -249,6 +256,8 @@ echo "  Verificación automática:  ./pruebas.sh  y  ./pruebas_kafka.sh"
 echo "  Día de inscripciones:     ./simulacro.sh"
 echo "  ¿Cuadran los datos?:      ./verificar_consistencia.sh"
 echo "  O prueba a mano:          abre http://localhost:3000"
+echo "    alumnos:      su matricula (A01234567, A01234568, ...) / alumno2026"
+echo "    coordinacion: COORDINACION_USUARIO / COORDINACION_PASSWORD del .env"
 echo "  Endpoints documentados en README.md"
 echo ""
 echo "  Apagar:  docker compose down"
